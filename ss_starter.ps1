@@ -8,6 +8,10 @@ $ErrorActionPreference = 'Stop'
 $base = 'https://raw.githubusercontent.com'
 $release = 'https://github.com'
 $downloads = [ordered]@{
+    'MeowModAnalyzer.ps1' = @(
+        "$base/MeowTonynoh/MeowModAnalyzer/refs/heads/main/MeowModAnalyzer.ps1"
+        '3ad6bb1036c3ba1e5dee3810520472b1e894e992a2e560294dbd848320cd8f7d'
+    )
     'aguascript.ps1' = @(
         "$base/AguaConGas17/Powershells/main/aguascript.ps1"
         '0c8e839d5912b878dcedc957c0b463f9f13190aab26c6588581cbfc63e18d819'
@@ -19,10 +23,6 @@ $downloads = [ordered]@{
     'JARParser.ps1' = @(
         "$base/l4rpsucks/Scripts/refs/heads/main/JARParser.ps1"
         'fab1e455d6f993c3acbdb21f9c03ea37c64a775b719df904350984cf020b0882'
-    )
-    'RedLotusBam.ps1' = @(
-        "$base/PureIntent/ScreenShare/main/RedLotusBam.ps1"
-        'd0870c0e460d6a5d74326d10ec169ba62131d995c4b1e300c1a868372410dc8c'
     )
     'CheckDeletedUSN.exe' = @(
         "$release/Orbdiff/CheckDeletedUSN/releases/download/v0.2.1/CheckDeletedUSN.exe"
@@ -94,39 +94,59 @@ function Set-LocalDependencies($Name, $Replacements) {
     $scripts[$Name] = $source
 }
 
-function Invoke-ScriptWindow($Name) {
+function Invoke-ScriptWindow($Name, [switch]$Detached) {
     $powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $source = $scripts[$Name]
-    if ($source.Length -gt 32766) {
-        throw "$Name exceeds the Windows limit for passing the script to its window."
+    $chunkSize = 30000
+    $chunks = [Collections.Generic.List[string]]::new()
+    $offset = 0
+    while ($offset -lt $source.Length) {
+        $length = [Math]::Min($chunkSize, $source.Length - $offset)
+        if (($offset + $length) -lt $source.Length -and [char]::IsHighSurrogate($source[$offset + $length - 1])) {
+            $length--
+        }
+        $chunks.Add($source.Substring($offset, $length))
+        $offset += $length
     }
 
-    # The child inherits the source through its process environment and clears it before running.
     $command = @'
-$source = $env:SS_STARTER_STEP_SOURCE; $dependencyFolder = $env:SS_STARTER_STEP_DEPENDENCIES; $name = $env:SS_STARTER_STEP_NAME; Remove-Item Env:SS_STARTER_STEP_SOURCE,Env:SS_STARTER_STEP_DEPENDENCIES,Env:SS_STARTER_STEP_NAME; $Host.UI.RawUI.WindowTitle = 'SS Starter - ' + $name; & ([ScriptBlock]::Create($source))
+$dependencyFolder = $env:SS_STARTER_STEP_DEPENDENCIES; $Host.UI.RawUI.WindowTitle = 'SS Starter - ' + $env:SS_STARTER_STEP_NAME; & (& { $count = [int]$env:SS_STARTER_STEP_CHUNKS; Remove-Item Env:SS_STARTER_STEP_CHUNKS,Env:SS_STARTER_STEP_DEPENDENCIES,Env:SS_STARTER_STEP_NAME -ErrorAction SilentlyContinue; $builder = New-Object Text.StringBuilder; for ($i = 0; $i -lt $count; $i++) { $var = 'SS_STARTER_STEP_SOURCE_' + $i; [void]$builder.Append([Environment]::GetEnvironmentVariable($var, 'Process')); Remove-Item ('Env:' + $var) }; [ScriptBlock]::Create($builder.ToString()) })
 '@
     $variables = @{
-        SS_STARTER_STEP_SOURCE = $source
-        SS_STARTER_STEP_DEPENDENCIES = $stage
+        SS_STARTER_STEP_CHUNKS = [string]$chunks.Count
         SS_STARTER_STEP_NAME = $Name
     }
+    if (-not $Detached) {
+        $variables['SS_STARTER_STEP_DEPENDENCIES'] = $stage
+    }
+    for ($i = 0; $i -lt $chunks.Count; $i++) {
+        $variables["SS_STARTER_STEP_SOURCE_$i"] = $chunks[$i]
+    }
     $previous = @{}
+    $child = $null
     try {
         foreach ($variable in $variables.Keys) {
             $previous[$variable] = [Environment]::GetEnvironmentVariable($variable, 'Process')
             [Environment]::SetEnvironmentVariable($variable, $variables[$variable], 'Process')
         }
-        $child = [SSStarter.ScriptJob]::Start($job, $powerShell, "-NoLogo -NoProfile -NoExit -Command $command")
+        $arguments = "-NoLogo -NoProfile -NoExit -Command $command"
+        if ($Detached) {
+            [SSStarter.ScriptJob]::StartDetached($powerShell, $arguments)
+        } else {
+            $child = [SSStarter.ScriptJob]::Start($job, $powerShell, $arguments)
+        }
     } finally {
         foreach ($variable in $previous.Keys) {
             [Environment]::SetEnvironmentVariable($variable, $previous[$variable], 'Process')
         }
     }
 
-    try {
-        [void]$child.WaitOne()
-    } finally {
-        $child.Dispose()
+    if ($child) {
+        try {
+            while (-not $child.WaitOne(250)) { }
+        } finally {
+            $child.Dispose()
+        }
     }
 }
 
@@ -238,7 +258,6 @@ public static WaitHandle Start(IntPtr job, string application, string arguments)
         initialized = InitializeProcThreadAttributeList(attributes, 1, 0, ref size);
         if (!initialized) { throw new Win32Exception(); }
 
-        // The job handle array must remain valid until the attribute list is deleted.
         jobList = Marshal.AllocHGlobal(IntPtr.Size);
         Marshal.WriteIntPtr(jobList, job);
         if (!UpdateProcThreadAttribute(attributes, 0, (IntPtr)JobListAttribute, jobList,
@@ -263,6 +282,19 @@ public static WaitHandle Start(IntPtr job, string application, string arguments)
         Marshal.FreeHGlobal(attributes);
     }
 }
+
+public static void StartDetached(string application, string arguments) {
+    ExtendedStartupInfo startup = new ExtendedStartupInfo();
+    startup.Startup.Size = Marshal.SizeOf(typeof(StartupInfo));
+    ProcessInfo process;
+    StringBuilder command = new StringBuilder("\"" + application + "\" " + arguments);
+    if (!CreateProcess(application, command, IntPtr.Zero, IntPtr.Zero, false,
+        CreateNewConsole, IntPtr.Zero, null, ref startup, out process)) {
+        throw new Win32Exception();
+    }
+    CloseHandle(process.Thread);
+    CloseHandle(process.Process);
+}
 '@
 }
 
@@ -280,14 +312,12 @@ function Open-FolderAndWait($Target) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     while (-not $openedHandle -and $timer.Elapsed.TotalSeconds -lt 20) {
         $newWindows = @([SSStarter.StarterWindow]::ExplorerWindows() | Where-Object { $_ -notin $existing })
-        if ($newWindows.Count -gt 1) {
-            throw "Multiple Explorer windows opened while starting $Target."
-        }
-        if ($newWindows.Count -eq 1) { $openedHandle = $newWindows[0] }
-        if (-not $openedHandle) { Start-Sleep -Milliseconds $pollIntervalMilliseconds }
+        if ($newWindows.Count) { $openedHandle = $newWindows[0] }
+        else { Start-Sleep -Milliseconds $pollIntervalMilliseconds }
     }
     if (-not $openedHandle) {
-        throw "Explorer did not report a new window for $Target."
+        Write-Warning "Explorer did not report a new window for $Target."
+        return
     }
     while ([SSStarter.StarterWindow]::IsWindow([IntPtr]$openedHandle)) {
         Start-Sleep -Milliseconds $pollIntervalMilliseconds
@@ -308,7 +338,7 @@ try {
 
     $stage = Join-Path ([IO.Path]::GetTempPath()) ('ss-starter-' + [guid]::NewGuid().ToString('N'))
     [void](New-Item -ItemType Directory -Path $stage)
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $scripts = @{}
     $verifiedDownloads = @{}
     $hashMismatches = [Collections.Generic.List[string]]::new()
@@ -325,7 +355,7 @@ try {
         } catch [IO.InvalidDataException] {
             $hashMismatches.Add($_.Exception.Message)
         } catch {
-            $otherIssues.Add("Не удалось скачать $name")
+            $otherIssues.Add($_.Exception.Message)
         }
     }
     $hadFailures = $verifiedDownloads.Count -ne $downloads.Count
@@ -380,7 +410,7 @@ try {
         $job = [SSStarter.ScriptJob]::Create()
     }
 
-    Add-Type -Name StarterWindow -Namespace SSStarter -UsingNamespace System.Collections.Generic,System.Text -MemberDefinition @'
+    if (-not ('SSStarter.StarterWindow' -as [type])) { Add-Type -Name StarterWindow -Namespace SSStarter -UsingNamespace System.Collections.Generic,System.Text -MemberDefinition @'
 [DllImport("user32.dll")]
 public static extern bool IsWindow(IntPtr hWnd);
 
@@ -404,12 +434,13 @@ public static IntPtr[] ExplorerWindows() {
     }, IntPtr.Zero);
     return handles.ToArray();
 }
-'@
+'@ }
+    if ($scripts.ContainsKey('MeowModAnalyzer.ps1')) { Invoke-ScriptWindow 'MeowModAnalyzer.ps1' -Detached }
     foreach ($name in 'aguascript.ps1', 'JVM.ps1', 'JARParser.ps1') {
         if ($scripts.ContainsKey($name)) { Invoke-ScriptWindow $name }
     }
 
-    foreach ($drive in [IO.DriveInfo]::GetDrives() | Sort-Object Name) {
+    foreach ($drive in [IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -in 'Fixed', 'Removable' } | Sort-Object Name) {
         if (-not $drive.IsReady) { continue }
 
         $recycleBin = Join-Path $drive.RootDirectory.FullName '$Recycle.Bin'
@@ -430,7 +461,6 @@ public static IntPtr[] ExplorerWindows() {
             Write-Warning "Folder does not exist: $folder"
         }
     }
-    if ($scripts.ContainsKey('RedLotusBam.ps1')) { Invoke-ScriptWindow 'RedLotusBam.ps1' }
     if ($hadFailures) { exit 1 }
 } catch {
     Clear-DownloadStatus
