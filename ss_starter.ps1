@@ -14,7 +14,7 @@ $downloads = [ordered]@{
     )
     'aguascript.ps1' = @(
         "$base/AguaConGas17/Powershells/main/aguascript.ps1"
-        '0c8e839d5912b878dcedc957c0b463f9f13190aab26c6588581cbfc63e18d819'
+        '360f7943df9690940b37a6468ef198d55ee3b8a7e77166852c43ea65acc59203'
     )
     'macro_scanner.ps1' = @(
         "$base/noobscreenshare/ss_starter/refs/heads/main/macro_scanner.ps1"
@@ -27,10 +27,6 @@ $downloads = [ordered]@{
     'JARParser.ps1' = @(
         "$base/l4rpsucks/Scripts/refs/heads/main/JARParser.ps1"
         'fab1e455d6f993c3acbdb21f9c03ea37c64a775b719df904350984cf020b0882'
-    )
-    'CheckDeletedUSN.exe' = @(
-        "$release/Orbdiff/CheckDeletedUSN/releases/download/v0.2.1/CheckDeletedUSN.exe"
-        '3cc655225c8f9b829ad446e4390c5c738f8e3ddb560493a52ee269aa00aadf42'
     )
     'PECmd.exe' = @(
         "$release/NoDiff-del/JARs/releases/download/Jar/PECmd.exe"
@@ -365,13 +361,6 @@ try {
     $hadFailures = $verifiedDownloads.Count -ne $downloads.Count
 
     $localDependencies = [ordered]@{
-        'aguascript.ps1' = @{
-            Files = @('CheckDeletedUSN.exe')
-            Replacements = [ordered]@{
-                '$checkDJ = "$env:TEMP\CheckDeletedUSN.exe"' = '$checkDJ = Join-Path $dependencyFolder "CheckDeletedUSN.exe"'
-                'Invoke-WebRequest -Uri $checkDJUri -UseBasicParsing -OutFile $checkDJ -ErrorAction Stop' = ''
-            }
-        }
         'JARParser.ps1' = @{
             Files = @('PECmd.exe', 'xxstrings64.exe')
             Replacements = [ordered]@{
