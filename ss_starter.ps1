@@ -448,7 +448,7 @@ public static IntPtr[] ExplorerWindows() {
         if ($scripts.ContainsKey($name)) { Invoke-ScriptWindow $name }
     }
 
-    Write-Host 'opening clipboard history (Win+V). press Esc to close it.' -ForegroundColor Cyan
+    Write-Host 'opening clipboard history (win+v). press Esc to close it.' -ForegroundColor Cyan
     [SSStarter.StarterWindow]::ShowClipboardHistory()
     [void](Read-Host 'return to this window and press Enter to open folders')
 
