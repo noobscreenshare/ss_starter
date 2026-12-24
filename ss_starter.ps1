@@ -14,11 +14,11 @@ $downloads = [ordered]@{
     )
     'aguascript.ps1' = @(
         "$base/AguaConGas17/Powershells/main/aguascript.ps1"
-        '360f7943df9690940b37a6468ef198d55ee3b8a7e77166852c43ea65acc59203'
+        '58805c027071017239dc21e5b4de314adcf3d984064017a1f9cc57eb4e27fba5'
     )
     'macro_scanner.ps1' = @(
         "$base/noobscreenshare/ss_starter/refs/heads/main/macro_scanner.ps1"
-        '56b3b7f9ade1bae9986d0acea9b713310a5ead834665dbe7b2d08af9a545f234'
+        'ce0673aea19a52032585bd8284b3f8c5fdb1c36e28edd6f975dd742fbf131f7f'
     )
     'JVM.ps1' = @(
         "$base/piespeas/MyPowerShellScripts-ssing/refs/heads/main/JVM.ps1"
@@ -53,7 +53,7 @@ function Clear-DownloadStatus {
 
 function Get-VerifiedDownload($Name, $Uri, $ExpectedHash, $Destination) {
     $ProgressPreference = 'SilentlyContinue'
-    Write-DownloadStatus "Downloading $Name..."
+    Write-DownloadStatus "downloading $Name..."
     try {
         if ($Destination) {
             $partialPath = "$Destination.part"
@@ -64,7 +64,7 @@ function Get-VerifiedDownload($Name, $Uri, $ExpectedHash, $Destination) {
             $bytes = $response.RawContentStream.ToArray()
         }
     } catch {
-        throw "$Name (download failed): $($_.Exception.GetBaseException().Message)"
+        throw "download failed for $Name. $($_.Exception.GetBaseException().Message)"
     }
 
     $sha256 = [Security.Cryptography.SHA256]::Create()
@@ -74,7 +74,7 @@ function Get-VerifiedDownload($Name, $Uri, $ExpectedHash, $Destination) {
         $sha256.Dispose()
     }
     if ($actual -ne $ExpectedHash) {
-        throw [IO.InvalidDataException]::new("$Name (hash mismatch)")
+        throw [IO.InvalidDataException]::new("hash mismatch for $Name")
     }
     if ($Destination) {
         [IO.File]::Move($partialPath, $Destination)
@@ -87,7 +87,7 @@ function Set-LocalDependencies($Name, $Replacements) {
     $source = $scripts[$Name]
     foreach ($before in $Replacements.Keys) {
         if (-not $source.Contains($before)) {
-            throw "Cannot configure the verified local dependencies for $Name."
+            throw "cannot configure the verified local dependencies for $Name."
         }
         $source = $source.Replace($before, $Replacements[$before])
     }
@@ -316,7 +316,7 @@ function Open-FolderAndWait($Target) {
         else { Start-Sleep -Milliseconds $pollIntervalMilliseconds }
     }
     if (-not $openedHandle) {
-        Write-Warning "Explorer did not report a new window for $Target."
+        Write-Warning "no new Explorer window detected for $Target."
         return
     }
     while ([SSStarter.StarterWindow]::IsWindow([IntPtr]$openedHandle)) {
@@ -377,7 +377,7 @@ try {
         $missing = @($dependency.Files | Where-Object { -not $verifiedDownloads.ContainsKey($_) })
         if ($missing.Count) {
             $scripts.Remove($name)
-            $otherIssues.Add(("Skipping {0} (unverified dependencies: {1})." -f $name, ($missing -join ', ')))
+            $otherIssues.Add(("skipping {0} (unverified dependencies: {1})." -f $name, ($missing -join ', ')))
             continue
         }
         try {
@@ -404,6 +404,21 @@ try {
     }
 
     if (-not ('SSStarter.StarterWindow' -as [type])) { Add-Type -Name StarterWindow -Namespace SSStarter -UsingNamespace System.Collections.Generic,System.Text -MemberDefinition @'
+[DllImport("user32.dll")]
+private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+
+public static void ShowClipboardHistory() {
+    const byte Win = 0x5B, V = 0x56;
+    const uint Extended = 1, KeyUp = 2;
+    keybd_event(Win, 0, Extended, UIntPtr.Zero);
+    try {
+        keybd_event(V, 0, 0, UIntPtr.Zero);
+        keybd_event(V, 0, KeyUp, UIntPtr.Zero);
+    } finally {
+        keybd_event(Win, 0, Extended | KeyUp, UIntPtr.Zero);
+    }
+}
+
 [DllImport("user32.dll")]
 public static extern bool IsWindow(IntPtr hWnd);
 
@@ -433,25 +448,20 @@ public static IntPtr[] ExplorerWindows() {
         if ($scripts.ContainsKey($name)) { Invoke-ScriptWindow $name }
     }
 
-    foreach ($drive in [IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -in 'Fixed', 'Removable' } | Sort-Object Name) {
-        if (-not $drive.IsReady) { continue }
-
-        $recycleBin = Join-Path $drive.RootDirectory.FullName '$Recycle.Bin'
-        if ([IO.Directory]::Exists($recycleBin)) {
-            Open-FolderAndWait $recycleBin
-        }
-    }
+    Write-Host 'Opening clipboard history (Win+V). Press Esc to close it.' -ForegroundColor Cyan
+    [SSStarter.StarterWindow]::ShowClipboardHistory()
+    [void](Read-Host 'Return to this window and press Enter to open folders')
 
     $shell = New-Object -ComObject Shell.Application
     $recent = $shell.NameSpace('shell:Recent')
     if ($recent) { Open-FolderAndWait $recent.Self.Path }
-    else { Write-Warning 'Windows did not resolve shell:Recent.' }
+    else { Write-Warning 'could not resolve shell:Recent.' }
 
     foreach ($folder in @($env:TEMP, (Join-Path $env:APPDATA 'Microsoft\Windows\PowerShell\PSReadLine'))) {
         if (Test-Path -LiteralPath $folder -PathType Container) {
             Open-FolderAndWait (Get-Item -LiteralPath $folder).FullName
         } else {
-            Write-Warning "Folder does not exist: $folder"
+            Write-Warning "folder does not exist: $folder"
         }
     }
     if ($hadFailures) { exit 1 }
@@ -465,7 +475,7 @@ public static IntPtr[] ExplorerWindows() {
         try {
             [IO.Directory]::Delete($stage, $true)
         } catch {
-            Write-Warning "Could not remove the temporary folder $stage. $($_.Exception.Message)"
+            Write-Warning "could not remove the temporary folder $stage. $($_.Exception.Message)"
         }
     }
 }
