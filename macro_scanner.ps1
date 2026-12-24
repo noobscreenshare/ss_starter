@@ -1,10 +1,25 @@
-﻿[CmdletBinding()]
+﻿<#
+.SYNOPSIS
+  Local macro scanner for 64-bit Windows.
+.DESCRIPTION
+  Dated activity is shown newest first. Current inventory and saved bindings are separate.
+  -ShowPrivate reveals startup parameters, browser origins and user paths locally.
+  Execution history comes only from Prefetch. USN shows file changes separately.
+.EXAMPLE
+  .\macro_scanner.ps1 -AllMatches
+#>
+
+[CmdletBinding()]
 param(
     [ValidateSet('', 'y', 'n')]
     [string]$InInstance = '',
 
     [ValidateRange(0, 10080)]
-    [int]$SinceMinutes = 0
+    [int]$SinceMinutes = 0,
+
+    [switch]$ShowPrivate,
+    [switch]$AllMatches
+
 )
 
 $ErrorActionPreference = 'Continue'
@@ -12,7 +27,7 @@ $ErrorActionPreference = 'Continue'
 $OutputEncoding = [System.Text.Encoding]::UTF8
 try { chcp 65001 | Out-Null } catch {}
 
-if (-not ('MacroDetector.NativeEngineV5' -as [type])) {
+if (-not ('MacroDetector.V10.NativeEngine' -as [type])) {
     Add-Type -Language CSharp -TypeDefinition @'
 using System;
 using System.Collections.Generic;
@@ -20,12 +35,13 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace MacroDetector
+namespace MacroDetector.V10
 {
     public sealed class InputDeviceInfo
     {
         public string Kind; // "mouse" or "keyboard"
         public string InstanceId;
+        public string ContainerId;
         public string Name;
         public string BusDesc;
         public string Manufacturer;
@@ -51,11 +67,10 @@ namespace MacroDetector
     public sealed class PrefetchScanReport
     {
         public List<PrefetchEntry> Entries = new List<PrefetchEntry>();
-        public List<string> ReadOnlyFiles = new List<string>();
-        public List<string> InvalidFiles = new List<string>();
-        public List<string> SpoofedFiles = new List<string>();
-        public bool DirReadOnly;
+        public string Error;
+        public bool Incomplete;
         public int TotalScanned;
+
     }
 
     public sealed class UsnEvent
@@ -63,6 +78,7 @@ namespace MacroDetector
         public string Drive;
         public DateTime FirstTime;
         public DateTime LastTime;
+        public long Sequence;
         public string FileName;
         public string FullPath;
         public uint CombinedReasons;
@@ -80,8 +96,7 @@ namespace MacroDetector
         public string Error;
         public DateTime? OldestRecordTime;
         public int TotalRecordsScanned;
-        public int BulkPrefetchDeleteCount;
-        public DateTime? BulkPrefetchDeleteTime;
+
         public List<UsnEvent> Events = new List<UsnEvent>();
     }
 
@@ -95,7 +110,7 @@ namespace MacroDetector
         public DateTime LastModified;
     }
 
-    public static class NativeEngineV5
+    public static class NativeEngine
     {
         // -------------------- SetupAPI --------------------
         [StructLayout(LayoutKind.Sequential)]
@@ -202,10 +217,17 @@ namespace MacroDetector
                         string vp = ExtractVidPid(id);
                         if (!string.IsNullOrEmpty(vp) && usbDescs.ContainsKey(vp)) bus = usbDescs[vp];
                     }
+                    DEVPROPKEY ck=new DEVPROPKEY {fmtid=new Guid("8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c"),pid=2};
+                    byte[] guid=new byte[16]; uint typ;
+                    string container="";
+                    if (SetupDiGetDeviceProperty(h,ref d,ref ck,out typ,guid,16,out req,0) && typ==13 && req==16) {
+                        Guid value=new Guid(guid);
+                        if(value!=Guid.Empty && value.ToString()!="00000000-0000-0000-ffff-ffffffffffff") container=value.ToString();
+                    }
                     output.Add(new InputDeviceInfo
                     {
                         Kind         = kind,
-                        InstanceId   = id,
+                        InstanceId   = id, ContainerId = container,
                         Name         = !string.IsNullOrEmpty(friendly) ? friendly : desc,
                         BusDesc      = bus,
                         Manufacturer = mfr,
@@ -286,7 +308,7 @@ namespace MacroDetector
                 int finalSize;
                 uint status = RtlDecompressBufferEx(COMPRESSION_FORMAT_XPRESS_HUFF,
                     output, output.Length, compressed, compressed.Length, out finalSize, workspace);
-                if (status != 0) return null;
+                if (status != 0 || finalSize != uncompressedSize) return null;
                 return output;
             }
             return null;
@@ -296,13 +318,16 @@ namespace MacroDetector
             string[] exeNamePatterns, string[] scriptExtensions)
         {
             byte[] data = DecompressPrefetchBytes(raw);
-            if (data == null || data.Length < 0x90) return null;
-            if (data[4] != 0x53 || data[5] != 0x43 || data[6] != 0x43 || data[7] != 0x41) return null;
+            if (data == null || data.Length < 0x90 || data[4] != 0x53 || data[5] != 0x43 || data[6] != 0x43 || data[7] != 0x41)
+                throw new InvalidDataException("Cannot decode Prefetch");
 
             int version = BitConverter.ToInt32(data, 0);
+            if (version!=17 && version!=23 && version!=26 && version!=30 && version!=31)
+                throw new InvalidDataException("Unsupported Prefetch version");
             string exeName = Encoding.Unicode.GetString(data, 0x10, 60);
             int nul = exeName.IndexOf('\0');
             if (nul >= 0) exeName = exeName.Substring(0, nul);
+            if (String.IsNullOrWhiteSpace(exeName)) throw new InvalidDataException("Missing executable");
 
             int metricsOffset = BitConverter.ToInt32(data, 0x54);
             int stringsOffset = BitConverter.ToInt32(data, 0x64);
@@ -331,7 +356,7 @@ namespace MacroDetector
             int runCount = (runCountOffset > 0 && runCountOffset + 4 <= data.Length)
                 ? BitConverter.ToInt32(data, runCountOffset) : 0;
 
-            string upperExe = (exeName + " " + fileName).ToUpperInvariant();
+            string upperExe = exeName.ToUpperInvariant();
             bool matchedByName = false;
             if (exeNamePatterns != null)
             {
@@ -343,7 +368,7 @@ namespace MacroDetector
 
             // ONLY extract actual macro script references (.ahk, .au3, .mgn, .amc, .rec, etc.) - never spam JSON/DLLs!
             var scriptRefs = new List<string>();
-            if (scriptExtensions != null && stringsOffset > 0 && stringsSize > 0 && stringsOffset + stringsSize <= data.Length)
+            if (scriptExtensions != null && stringsOffset > 0 && stringsSize > 0 && stringsOffset <= data.Length - stringsSize)
             {
                 string allStr = Encoding.Unicode.GetString(data, stringsOffset, stringsSize);
                 string[] parts = allStr.Split('\0');
@@ -382,36 +407,14 @@ namespace MacroDetector
             };
         }
 
-        private static bool IsValidPfFileName(string fileName)
-        {
-
-            if (string.IsNullOrEmpty(fileName) || fileName.Length < 14) return false;
-            if (!fileName.EndsWith(".pf", StringComparison.OrdinalIgnoreCase)) return false;
-            int dash = fileName.LastIndexOf('-');
-            if (dash <= 0 || fileName.Length - dash != 12) return false;
-            for (int i = dash + 1; i < dash + 9; i++)
-            {
-                char c = fileName[i];
-                bool hex = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
-                if (!hex) return false;
-            }
-            return true;
-        }
-
         public static PrefetchScanReport ScanPrefetchDirectory(string prefetchDir,
             string[] exeNamePatterns, string[] scriptExtensions)
         {
             var report = new PrefetchScanReport();
-            if (!Directory.Exists(prefetchDir)) return report;
-            try
-            {
-                var di = new DirectoryInfo(prefetchDir);
-                if ((di.Attributes & FileAttributes.ReadOnly) != 0) report.DirReadOnly = true;
-            }
-            catch { }
 
             string[] files;
-            try { files = Directory.GetFiles(prefetchDir, "*.pf"); } catch { return report; }
+            try { files = Directory.GetFiles(prefetchDir, "*.pf"); }
+            catch (Exception ex) { report.Error = "PF directory unavailable (" + ex.GetType().Name + ")"; return report; }
 
             for (int i = 0; i < files.Length; i++)
             {
@@ -420,46 +423,15 @@ namespace MacroDetector
                     string f = files[i];
                     var fi = new FileInfo(f);
                     report.TotalScanned++;
-
-                    if ((fi.Attributes & FileAttributes.ReadOnly) != 0)
-                        report.ReadOnlyFiles.Add(fi.Name);
-
-                    if (!IsValidPfFileName(fi.Name))
-                    {
-                        report.InvalidFiles.Add(fi.Name + " (bad filename format)");
+                    if ((fi.Attributes & FileAttributes.ReparsePoint)!=0 || fi.Length > 64L*1024*1024) {
+                        report.Incomplete = true;
                         continue;
                     }
+                    var entry = ParsePrefetchBytes(File.ReadAllBytes(f), fi.Name, f, fi.LastWriteTime, exeNamePatterns, scriptExtensions);
 
-                    byte[] raw = File.ReadAllBytes(f);
-                    if (raw.Length < 100)
-                    {
-                        report.InvalidFiles.Add(fi.Name + " (" + raw.Length + " B - empty/echoed)");
-                        continue;
-                    }
-
-                    byte[] dec = DecompressPrefetchBytes(raw);
-                    if (dec == null || dec.Length < 0x90 || dec[4] != 0x53 || dec[5] != 0x43 || dec[6] != 0x43 || dec[7] != 0x41)
-                    {
-                        report.InvalidFiles.Add(fi.Name + " (corrupt/echoed non-SCCA)");
-                        continue;
-                    }
-
-                    string internalExe = Encoding.Unicode.GetString(dec, 0x10, 60);
-                    int nul = internalExe.IndexOf('\0');
-                    if (nul >= 0) internalExe = internalExe.Substring(0, nul);
-                    string expectedPrefix = fi.Name.Substring(0, fi.Name.LastIndexOf('-'));
-                    if (!string.IsNullOrEmpty(internalExe) && !expectedPrefix.Equals(internalExe, StringComparison.OrdinalIgnoreCase))
-                    {
-
-                        string truncExpected = expectedPrefix.Length > 29 ? expectedPrefix.Substring(0, 29) : expectedPrefix;
-                        if (!truncExpected.Equals(internalExe, StringComparison.OrdinalIgnoreCase))
-                            report.SpoofedFiles.Add(fi.Name + " (internal: " + internalExe + ")");
-                    }
-
-                    var entry = ParsePrefetchBytes(dec, fi.Name, f, fi.LastWriteTime, exeNamePatterns, scriptExtensions);
                     if (entry != null) report.Entries.Add(entry);
                 }
-                catch { }
+                catch (Exception) { report.Incomplete = true; }
             }
             return report;
         }
@@ -490,6 +462,39 @@ namespace MacroDetector
             }
         }
 
+        // sqlite.org/fileformat2.html#walformat: rolling checksum over header, then paired frame fields and page bytes.
+        static uint Word(byte[] b,int at,bool little) {
+            if (little) return BitConverter.ToUInt32(b,at);
+            return ((uint)b[at]<<24)|((uint)b[at+1]<<16)|((uint)b[at+2]<<8)|b[at+3];
+        }
+        static void Fold(byte[] b,int pos,int len,bool le,ref uint x,ref uint y) {
+            unchecked {
+                for (int end=pos+len;pos<end;pos+=8) {
+                    x+=Word(b,pos,le)+y;
+                    y+=Word(b,pos+4,le)+x;
+                }
+            }
+        }
+        public static int ValidEnd(byte[] w,int size) {
+            if (w.Length<32 || size<512 || size>65536 || (size&(size-1))!=0) return 0;
+            uint magic=Word(w,0,false);
+            if ((magic&0xfffffffe)!=0x377f0682 || Word(w,4,false)!=3007000 || Word(w,8,false)!=size) return 0;
+            bool le=(magic&1)==0;
+            uint x=0,y=0;
+            Fold(w,0,24,le,ref x,ref y);
+            if (x!=Word(w,24,false)||y!=Word(w,28,false)) return 0;
+            int pos=32;
+            while (pos+24+size<=w.Length) {
+                uint pg=Word(w,pos,false);
+                if (pg==0 || pg>33554432/size || Word(w,pos+4,false)>33554432/size ||
+                    Word(w,pos+8,false)!=Word(w,16,false)||Word(w,pos+12,false)!=Word(w,20,false)) break;
+                Fold(w,pos,8,le,ref x,ref y);
+                Fold(w,pos+24,size,le,ref x,ref y);
+                if (x!=Word(w,pos+16,false)||y!=Word(w,pos+20,false)) break;
+                pos+=size+24;
+            }
+            return pos;
+        }
         public static SqliteOverlayResult ReadSqliteWithWal(string dbPath)
         {
             var res = new SqliteOverlayResult();
@@ -498,7 +503,12 @@ namespace MacroDetector
                 if (!File.Exists(dbPath)) return res;
                 var dbFi = new FileInfo(dbPath);
                 res.LastModified = dbFi.LastWriteTime;
+                if (dbFi.Length < 100 || dbFi.Length > 32L * 1024 * 1024) return res;
                 byte[] db = ReadAllBytesShared(dbPath, 32 * 1024 * 1024);
+                if (db.Length != dbFi.Length || Encoding.ASCII.GetString(db,0,16) != "SQLite format 3\0") return res;
+                int pageSize = db[16]*256+db[17];
+                if (pageSize == 1) pageSize = 65536;
+                if (pageSize < 512 || (pageSize & (pageSize-1)) != 0 || db.Length % pageSize != 0) return res;
 
                 string walPath = dbPath + "-wal";
                 if (!File.Exists(walPath))
@@ -511,7 +521,9 @@ namespace MacroDetector
 
                 var walFi = new FileInfo(walPath);
                 if (walFi.LastWriteTime > res.LastModified) res.LastModified = walFi.LastWriteTime;
+                if (walFi.Length > 32L * 1024 * 1024) return res;
                 byte[] wal = ReadAllBytesShared(walPath, 32 * 1024 * 1024);
+                if (wal.Length != walFi.Length || (wal.Length > 0 && wal.Length < 32)) return res;
 
                 if (wal.Length < 32)
                 {
@@ -521,16 +533,9 @@ namespace MacroDetector
                     return res;
                 }
 
-                uint magic = ReadBE32(wal, 0);
-                int pgSz = (int)ReadBE32(wal, 8);
-                if ((magic != 0x377F0682 && magic != 0x377F0683) || pgSz < 512 || pgSz > 65536)
-                {
-                    res.EffectiveText = Encoding.UTF8.GetString(db);
-                    res.HistoricalText = Encoding.UTF8.GetString(wal);
-                    res.Success = true;
-                    return res;
-                }
-
+                int pgSz = pageSize;
+                int validEnd=ValidEnd(wal,pgSz);
+                if (validEnd==0) return res;
                 uint s1 = ReadBE32(wal, 16);
                 uint s2 = ReadBE32(wal, 20);
                 int frameSize = 24 + pgSz;
@@ -550,7 +555,7 @@ namespace MacroDetector
                     uint fs1 = ReadBE32(wal, pos + 8);
                     uint fs2 = ReadBE32(wal, pos + 12);
 
-                    if (inLive && (fs1 != s1 || fs2 != s2))
+                    if (inLive && (pos>=validEnd || fs1 != s1 || fs2 != s2))
                         inLive = false;
 
                     int dataOff = pos + 24;
@@ -607,7 +612,7 @@ namespace MacroDetector
         }
 
         private const uint GENERIC_READ  = 0x80000000;
-        private const uint GENERIC_WRITE = 0x40000000;
+
         private const uint FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004;
         private const uint OPEN_EXISTING = 3;
         private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
@@ -706,6 +711,9 @@ namespace MacroDetector
         private static void CollectWatchedFrns(string rootPath, HashSet<ulong> frns, string[] noiseFolders, int maxDepth, int depth)
         {
             if (depth > maxDepth || !Directory.Exists(rootPath)) return;
+            try {
+                if ((File.GetAttributes(rootPath) & (FileAttributes.ReparsePoint | FileAttributes.Offline)) != 0) return;
+            } catch { return; }
             string up = rootPath.ToUpperInvariant();
             for (int i = 0; i < noiseFolders.Length; i++)
                 if (up.Contains(noiseFolders[i])) return;
@@ -793,7 +801,6 @@ namespace MacroDetector
         public static UsnVolumeReport ScanUsnJournal(
             string driveLetter,
             DateTime cutoffLocal,
-            DateTime recentCutoffLocal,
             string[] watchedDirectories,
             string[] macroExtensions,
             string[] pureMacroKeywords,
@@ -803,9 +810,7 @@ namespace MacroDetector
             var report = new UsnVolumeReport { Drive = driveLetter + ":" };
             string volPath = @"\\.\" + driveLetter + ":";
 
-            IntPtr hVol = CreateFile(volPath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero);
-            if (hVol == INVALID_HANDLE)
-                hVol = CreateFile(volPath, GENERIC_READ, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero);
+            IntPtr hVol = CreateFile(volPath, GENERIC_READ, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero);
             if (hVol == INVALID_HANDLE)
             {
                 int err = Marshal.GetLastWin32Error();
@@ -842,11 +847,10 @@ namespace MacroDetector
                     }
                 }
                 ulong prefetchFrn = 0;
-                if (driveLetter.Equals("C", StringComparison.OrdinalIgnoreCase))
-                    prefetchFrn = GetDirectoryFrn(@"C:\Windows\Prefetch");
+                if (Environment.SystemDirectory.StartsWith(drivePrefix,StringComparison.OrdinalIgnoreCase))
+                    prefetchFrn = GetDirectoryFrn(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"Prefetch"));
 
                 long cutoffFileTime = cutoffLocal.ToUniversalTime().ToFileTimeUtc();
-                long recentFileTime = recentCutoffLocal.ToUniversalTime().ToFileTimeUtc();
                 const int bufSize = 1024 * 1024;
                 IntPtr outBuf = Marshal.AllocHGlobal(bufSize);
                 int rSize = Marshal.SizeOf(typeof(READ_USN_JOURNAL_DATA_V0));
@@ -856,13 +860,12 @@ namespace MacroDetector
                 var dirMap = new Dictionary<ulong, DirNode>(4096);
                 var pathCache = new Dictionary<ulong, string>(1024);
                 var grouped = new Dictionary<string, UsnEvent>(StringComparer.OrdinalIgnoreCase);
-                var pfDeleteTimestamps = new List<long>();
 
                 try
                 {
                     var readData = new READ_USN_JOURNAL_DATA_V0
                     {
-                        StartUsn = 0,
+                        StartUsn = journal.FirstUsn,
                         ReasonMask = 0xFFFFFFFF,
                         ReturnOnlyOnClose = 0,
                         Timeout = 0,
@@ -875,7 +878,6 @@ namespace MacroDetector
                         USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE |
                         USN_REASON_RENAME_OLD_NAME | USN_REASON_RENAME_NEW_NAME;
 
-                    bool anyReadOk = false;
                     while (readData.StartUsn < journal.NextUsn)
                     {
                         Marshal.StructureToPtr(readData, inBuf, false);
@@ -883,26 +885,32 @@ namespace MacroDetector
                         if (!DeviceIoControl(hVol, FSCTL_READ_USN_JOURNAL, inBuf, rSize, outBuf, bufSize, out bytesReturned, IntPtr.Zero))
                         {
                             int err = Marshal.GetLastWin32Error();
-                            if (!anyReadOk && err != 38)
+                            if (err != 38)
                             {
                                 report.Error = "FSCTL_READ_USN_JOURNAL failed (Win32 error " + err + ")";
                                 return report;
                             }
                             break;
                         }
-                        anyReadOk = true;
+
                         if (bytesReturned <= 8) break;
 
                         Marshal.Copy(outBuf, managedBuf, 0, bytesReturned);
                         long nextUsn = BitConverter.ToInt64(managedBuf, 0);
-                        if (nextUsn <= readData.StartUsn) break;
+                        if (nextUsn <= readData.StartUsn) {
+                            report.Error = "USN cursor did not advance";
+                            return report;
+                        }
                         readData.StartUsn = nextUsn;
 
                         int pos = 8;
                         while (pos + 60 <= bytesReturned)
                         {
                             int recLen = BitConverter.ToInt32(managedBuf, pos);
-                            if (recLen <= 0 || pos + recLen > bytesReturned) break;
+                            if (recLen < 60 || recLen > bytesReturned - pos) {
+                                report.Error = "Malformed USN record";
+                                return report;
+                            }
 
                             ushort major = BitConverter.ToUInt16(managedBuf, pos + 4);
                             ulong frn, parentFrn;
@@ -920,7 +928,7 @@ namespace MacroDetector
                                 nameLen   = BitConverter.ToUInt16(managedBuf, pos + 56);
                                 nameOff   = BitConverter.ToUInt16(managedBuf, pos + 58);
                             }
-                            else if (major == 3 && pos + 76 <= bytesReturned)
+                            else if (major == 3 && recLen >= 76)
                             {
                                 frn       = BitConverter.ToUInt64(managedBuf, pos + 8);
                                 parentFrn = BitConverter.ToUInt64(managedBuf, pos + 24);
@@ -943,7 +951,7 @@ namespace MacroDetector
                             }
 
                             bool isDir = (attrs & 0x10) != 0;
-                            string fileName = (nameLen > 0 && pos + nameOff + nameLen <= bytesReturned)
+                            string fileName = (nameLen > 0 && nameOff + nameLen <= recLen)
                                 ? Encoding.Unicode.GetString(managedBuf, pos + nameOff, nameLen)
                                 : "";
 
@@ -961,12 +969,6 @@ namespace MacroDetector
                             }
 
                             string upperName = fileName.ToUpperInvariant();
-                            if (upperName.StartsWith("MACRO_DETECTOR"))
-                            {
-                                pos += recLen;
-                                continue;
-                            }
-
                             bool isDelete = (reason & USN_REASON_FILE_DELETE) != 0;
                             bool inWatched = watchedFrns.Contains(parentFrn);
                             bool inPrefetch = (prefetchFrn != 0 && parentFrn == prefetchFrn);
@@ -974,10 +976,22 @@ namespace MacroDetector
                             string category = null;
                             bool isMacroPfDel = false;
 
-                            if (inPrefetch && isDelete && upperName.EndsWith(".PF"))
+                            if (upperName.EndsWith(".MFC") || upperName.EndsWith(".MCF") || upperName.EndsWith(".MSMACRO")
+                                || upperName.EndsWith(".DCT") || upperName.EndsWith(".MA32AIY") || upperName=="SEQUENCE.DAT")
                             {
-
-                                pfDeleteTimestamps.Add(ts);
+                                string parent = (ResolveFrnPath(hVol,parentFrn,pathCache,dirMap,driveLetter,0) ?? "").ToUpperInvariant() + @"\";
+                                if (((upperName.EndsWith(".MFC") || upperName.EndsWith(".MCF")) && parent.Contains(@"\BYCOMBO-2\MAC\"))
+                                    || (upperName.EndsWith(".MSMACRO") && parent.Contains(@"\MACRODB\"))
+                                    || (upperName.EndsWith(".DCT") && parent.Contains(@"\BY-COMBO\"))
+                                    || (upperName.EndsWith(".MA32AIY") && parent.Contains(@"\BLACKWEB GAMING AP\CONFIG\"))
+                                    || (upperName=="SEQUENCE.DAT" && parent.Contains(@"\KROM KOLT\CONFIG\")))
+                                    category="VendorFile";
+                                else if ((upperName.EndsWith(".MFC") || upperName.EndsWith(".MCF")) && parent==@"\")
+                                    category="UnknownPath";
+                            }
+                            else if (inPrefetch && isDelete && upperName.EndsWith(".PF"))
+                            {
+                                category = "PrefetchDeleted";
 
                                 for (int k = 0; k < allMacroPfKeywords.Length; k++)
                                 {
@@ -989,11 +1003,9 @@ namespace MacroDetector
                                     }
                                 }
                             }
-                            else if (inWatched)
+                            else if (inWatched && (IsImportantSuiteConfigFile(upperName) || Array.Exists(macroExtensions, ext => upperName.EndsWith(ext))))
                             {
-
-                                if (IsImportantSuiteConfigFile(upperName) && (isDelete || ts >= recentFileTime))
-                                    category = "SuiteConfig";
+                                category = Array.Exists(macroExtensions, ext => upperName.EndsWith(ext)) ? "MacroScript" : "SuiteConfig";
                             }
                             else
                             {
@@ -1059,7 +1071,12 @@ namespace MacroDetector
                                 if (!isNoise)
                                 {
                                     DateTime localTime = DateTime.FromFileTimeUtc(ts).ToLocalTime();
-                                    string groupKey = frn.ToString("X16") + "|" + fileName;
+                                    // Coalesce repeated notifications only for the same action, path and second.
+                                    uint action = reason & interestingReasons;
+                                    // A write can set several data flags and produce repeated close notifications.
+                                    if ((action & 7) != 0) action=(action & ~7u) | 1u;
+                                    string groupKey = frn.ToString("X16") + "|" + parentFrn.ToString("X16") + "|" +
+                                        (ts / TimeSpan.TicksPerSecond) + "|" + action + "|" + fileName;
                                     UsnEvent ev;
                                     if (!grouped.TryGetValue(groupKey, out ev))
                                     {
@@ -1086,6 +1103,7 @@ namespace MacroDetector
                                         if (inWatched) ev.InWatchedFolder = true;
                                         if (isMacroPfDel) ev.IsMacroPrefetchDelete = true;
                                     }
+                                    ev.Sequence = report.TotalRecordsScanned;
                                 }
                             }
 
@@ -1093,29 +1111,13 @@ namespace MacroDetector
                         }
                     }
 
-                    if (pfDeleteTimestamps.Count >= 20)
-                    {
-                        pfDeleteTimestamps.Sort();
-                        int bestCount = 0;
-                        long bestTs = 0;
-                        const long fiveSecTicks = 50000000L;
-                        int left = 0;
-                        for (int right = 0; right < pfDeleteTimestamps.Count; right++)
-                        {
-                            while (pfDeleteTimestamps[right] - pfDeleteTimestamps[left] > fiveSecTicks) left++;
-                            int cnt = right - left + 1;
-                            if (cnt > bestCount) { bestCount = cnt; bestTs = pfDeleteTimestamps[right]; }
-                        }
-                        if (bestCount >= 20)
-                        {
-                            report.BulkPrefetchDeleteCount = bestCount;
-                            report.BulkPrefetchDeleteTime = DateTime.FromFileTimeUtc(bestTs).ToLocalTime();
-                        }
-                    }
-
+                    var existence = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
                     foreach (var ev in grouped.Values)
                     {
-                        ev.StillExists = File.Exists(ev.FullPath);
+                        bool exists;
+                        if (!existence.TryGetValue(ev.FullPath, out exists))
+                            existence[ev.FullPath] = exists = File.Exists(ev.FullPath);
+                        ev.StillExists = exists;
                         report.Events.Add(ev);
                     }
                     report.Success = true;
@@ -1131,7 +1133,142 @@ namespace MacroDetector
         }
     }
 }
-'@
+namespace MacroDetector.V10 {
+    using System.Diagnostics;
+    public static class SessionClock {
+
+        [DllImport("kernel32.dll")] public static extern ulong GetTickCount64();
+        [DllImport("wtsapi32.dll", CharSet=CharSet.Unicode)]
+        static extern bool WTSQuerySessionInformationW(IntPtr server, int session, int info, out IntPtr data, out int size);
+        [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr ptr);
+        [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+        struct Session {
+            public int Level;
+            public int Padding; // aligned WTSINFOEX_LEVEL1_W
+            public int Id, State, Flags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst=33)] public string Station;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst=21)] public string User;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst=18)] public string Domain;
+            public long Logon;
+        }
+        public static DateTime? LogonTime() {
+            IntPtr data; int size;
+            int id = Process.GetCurrentProcess().SessionId;
+            if (!WTSQuerySessionInformationW(IntPtr.Zero,id,25,out data,out size)) return null;
+            try {
+                if (size < Marshal.SizeOf(typeof(Session))) return null;
+                Session s = (Session)Marshal.PtrToStructure(data,typeof(Session));
+                if (s.Level!=1 || s.Id!=id || s.Logon<=0) return null;
+                return DateTime.FromFileTime(s.Logon);
+            } finally { WTSFreeMemory(data); }
+        }
+
+    }
+}
+'@ -ErrorAction Stop
+}
+
+if (-not ('MacroDetector.GHubData' -as [type])) {
+    Add-Type -Language CSharp -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+namespace MacroDetector {
+    // Read a committed SQLite snapshot including the WAL. Never create or modify a database.
+    public static class GHubData {
+        const string Lib = "winsqlite3.dll";
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)]
+        static extern int sqlite3_open_v2(byte[] path, out IntPtr db, int flags, IntPtr vfs);
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)]
+        static extern int sqlite3_prepare_v2(IntPtr db, byte[] sql, int len, out IntPtr stmt, IntPtr tail);
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)]
+        static extern int sqlite3_step(IntPtr stmt);
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)]
+        static extern int sqlite3_column_bytes(IntPtr stmt,int col);
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)]
+        static extern IntPtr sqlite3_column_blob(IntPtr stmt,int col);
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)]
+        static extern int sqlite3_finalize(IntPtr stmt);
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)]
+        static extern int sqlite3_close(IntPtr db);
+
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport(Lib, CallingConvention=CallingConvention.Cdecl)]
+        static extern int sqlite3_deserialize(IntPtr db, IntPtr schema, IntPtr data, long size, long cap, uint flags);
+        public static string Read(string path) { return ReadData(path,null); }
+        public static string ReadSnapshot(byte[] image) { return ReadData(":memory:",image); }
+        static string ReadData(string path,byte[] image) {
+            IntPtr db=IntPtr.Zero, stmt=IntPtr.Zero;
+            GCHandle pin=new GCHandle();
+            try {
+                int rc=sqlite3_open_v2(Encoding.UTF8.GetBytes(path+"\0"),out db,image==null?1:6,IntPtr.Zero);
+                if (rc!=0) throw new IOException("SQLite open "+rc);
+                if (image!=null) {
+                    if (image.Length<100 || image.Length>33554432) throw new IOException("Snapshot size");
+                    byte[] copy=new byte[image.Length+32];
+                    Buffer.BlockCopy(image,0,copy,0,image.Length);
+                    copy[18]=copy[19]=1; // Only the private in-memory copy uses rollback mode.
+                    pin=GCHandle.Alloc(copy,GCHandleType.Pinned);
+                    rc=sqlite3_deserialize(db,IntPtr.Zero,pin.AddrOfPinnedObject(),image.Length,image.Length,4);
+                    if (rc!=0) throw new IOException("SQLite snapshot "+rc);
+                }
+                byte[] query=Encoding.UTF8.GetBytes("SELECT file FROM data ORDER BY _id DESC LIMIT 1\0");
+                rc=sqlite3_prepare_v2(db,query,-1,out stmt,IntPtr.Zero);
+                if (rc!=0) throw new IOException("SQLite schema "+rc);
+                rc=sqlite3_step(stmt);
+                if (rc!=100) throw new IOException("SQLite read "+rc);
+                int len=sqlite3_column_bytes(stmt,0);
+                if (len<=0 || len>32*1024*1024) throw new IOException("Unexpected G HUB record size");
+                IntPtr ptr=sqlite3_column_blob(stmt,0);
+                if (ptr==IntPtr.Zero) throw new IOException("Empty G HUB record");
+                byte[] data=new byte[len];
+                Marshal.Copy(ptr,data,0,len);
+                return Encoding.UTF8.GetString(data).Trim('\uFEFF','\0');
+            } finally {
+                if (stmt!=IntPtr.Zero) sqlite3_finalize(stmt);
+                if (db!=IntPtr.Zero) sqlite3_close(db);
+                if (pin.IsAllocated) pin.Free();
+            }
+        }
+        static int ReadFrameWord(byte[] w,int p) {
+            return (w[p]<<24)|(w[p+1]<<16)|(w[p+2]<<8)|w[p+3];
+        }
+        public static IEnumerable<byte[]> Snapshots(byte[] db,byte[] w,int size,int limit) {
+            if (size<512 || size>65536 || limit>w.Length || limit<32 || (limit-32)%(size+24)!=0) throw new IOException("Invalid WAL");
+            byte[] cur=db;
+            yield return cur;
+            int start=32, count=0;
+            long total=db.Length;
+            for(int p=32;p<limit;p+=size+24) {
+                int n=ReadFrameWord(w,p+4);
+                if(n==0) continue;
+                if(n<0 || n>33554432/size) throw new IOException("Invalid snapshot");
+                total+=(long)n*size;
+                if(++count>512 || total>536870912) throw new IOException("Snapshot limit");
+                byte[] next=new byte[n*size];
+                Buffer.BlockCopy(cur,0,next,0,Math.Min(cur.Length,next.Length));
+                for(int q=start;q<=p;q+=size+24) {
+                    int pg=ReadFrameWord(w,q);
+                    if(pg<=n) Buffer.BlockCopy(w,q+24,next,(pg-1)*size,size);
+                }
+                cur=next;
+                start=p+size+24;
+                yield return cur;
+            }
+        }
+    }
+}
+
+'@ -ErrorAction Stop
 }
 
 $UsbVidBrands = @{
@@ -1211,7 +1348,8 @@ $PureMacroKeywords = @(
 $MouseSuiteKeywords = @(
     'LGHUB', 'LCORE', 'SYNAPSE', 'STEELSERIES', 'ICUE', 'GLORIOUS', 'ROCCAT',
     'REDRAGON', 'ATTACKSHARK', 'ATKHUB', 'VGNHUB', 'VXEHUB', 'LAMZU',
-    'DARMOSHARK', 'WLMOUSE', 'WOOTILITY', 'ARMOURYCRATE', 'NGENUITY', 'BYCOMBO'
+    'DARMOSHARK', 'WLMOUSE', 'WOOTILITY', 'ARMOURYCRATE', 'NGENUITY', 'BYCOMBO',
+    'ONIKUMA','OEMDRV','RAZERAPPENGINE','MOTOSPEED','BLACKWEB','MARVO','KROM KOLT','AWCC','ROG ARMOURY'
 )
 
 $AllExecutionKeywords = $PureMacroKeywords + $MouseSuiteKeywords
@@ -1272,7 +1410,7 @@ function Get-WatchedConfigProfiles {
         foreach ($item in (Get-ItemProperty -Path $hive -ErrorAction SilentlyContinue)) {
             $dn  = [string]$item.DisplayName
             $loc = ([string]$item.InstallLocation).Trim().Trim('"').TrimEnd('\')
-            if (-not $dn -or -not $loc -or -not (Test-Path -LiteralPath $loc -PathType Container)) { continue }
+            if (!$dn -or $loc -notmatch '^[A-Za-z]:\\[^\\]' -or !(Test-Path -LiteralPath $loc -PathType Container -ErrorAction SilentlyContinue)) { continue }
             if ($dn -match '(?i)(attack\s*shark|bloody|a4tech|keydominator|redragon|glorious|roccat|motospeed|fantech|delux|ajazz|marvo|lamzu|darmoshark|wlmouse|vgn|vxe|atk\s*hub|x-mouse|macrogamer|tinytask|autoclick|tgmacro|rewasd|pulover|jitbit|ghostmouse|clickermann)') {
                 $dataSub = Join-Path $loc 'Data'
                 $target  = if (Test-Path -LiteralPath $dataSub -PathType Container) { $dataSub } else { $loc }
@@ -1286,15 +1424,10 @@ function Get-WatchedConfigProfiles {
     return $profiles
 }
 
-$script:HighFindings = [Collections.Generic.List[PSCustomObject]]::new()
-$script:HighByKey    = @{}
-$script:MedFindings  = [Collections.Generic.List[string]]::new()
 $script:MarginLeft   = 4
 $script:UiWidth      = 92
-$script:TagMaxWidth  = 10
 $script:TagSlotWidth = 14
-$script:ContentWidth = 78
-$script:SubWidth     = 75
+
 $script:UseVt        = $false
 $script:Esc          = [string][char]27
 $script:PrevHadSubs  = $false
@@ -1302,6 +1435,7 @@ $script:SecRowCount  = 0
 
 $script:GlyphSquare  = [string][char]0x25A0
 $script:GlyphDot     = [string][char]0x00B7
+
 $script:GlyphRule    = [string][char]0x2500
 $script:GlyphPipe    = [string][char]0x2502
 $script:GlyphTee     = [string][char]0x251C
@@ -1327,6 +1461,8 @@ $script:Theme = @{
     PassiveTxt = @{ Fg = @(148, 163, 184); Bg = $null;           Bold = $false; FgCol = 'Gray';       BgCol = $null        }
     Steel      = @{ Fg = @(100, 116, 139); Bg = $null;           Bold = $false; FgCol = 'DarkGray';   BgCol = $null        }
     Snow       = @{ Fg = @(241, 245, 249); Bg = $null;           Bold = $false; FgCol = 'White';      BgCol = $null        }
+    FieldBold  = @{ Fg = @(186, 212, 239); Bg = $null;           Bold = $true;  FgCol = 'White';      BgCol = $null        }
+    DetailRail = @{ Fg = @(106, 137, 171); Bg = $null;           Bold = $false; FgCol = 'Gray';       BgCol = $null        }
     SnowBold   = @{ Fg = @(255, 255, 255); Bg = $null;           Bold = $true;  FgCol = 'White';      BgCol = $null        }
     CoolMist   = @{ Fg = @(203, 213, 225); Bg = $null;           Bold = $false; FgCol = 'Gray';       BgCol = $null        }
     Rail       = @{ Fg = @(51, 65, 85);    Bg = $null;           Bold = $false; FgCol = 'DarkGray';   BgCol = $null        }
@@ -1337,26 +1473,21 @@ $script:Theme = @{
     VerdictOk  = @{ Fg = @(4, 33, 22);     Bg = @(52, 211, 153); Bold = $true;  FgCol = 'Black';      BgCol = 'DarkGreen'  }
 }
 
+function Update-UiWidth {
+    $winW = 90
+    try {
+        if (![Console]::IsOutputRedirected -and [Console]::WindowWidth -gt 0) { $winW = [Console]::WindowWidth }
+    } catch {}
+    $script:MarginLeft = if ($winW -ge 98) { 4 } elseif ($winW -lt 64) { 1 } else { 2 }
+    # Reserve the wider layout for sections with paths, command lines and assignments.
+    $maxWidth = if ($script:Stats.Section -in '01','03','04','05','06','07') { 176 } else { 144 }
+    $script:UiWidth = [Math]::Max(26,[Math]::Min($maxWidth,$winW-2*$script:MarginLeft))
+    $script:TagSlotWidth = if ($winW -lt 70) { 13 } else { 14 }
+}
+
 function Initialize-ConsoleTheme {
     $script:UseVt = $false
-
-    $winW = 80
-    try {
-        if (-not [Console]::IsOutputRedirected) {
-            $w = [Console]::WindowWidth
-            if ($w -ge 60) { $winW = $w }
-        }
-    } catch {}
-
-    if ($winW -ge 98) {
-        $script:MarginLeft = 4
-        $script:UiWidth    = [Math]::Min(94, $winW - 8)
-    } else {
-        $script:MarginLeft = 2
-        $script:UiWidth    = [Math]::Max(72, [Math]::Min(76, $winW - 4))
-    }
-    $script:ContentWidth = $script:UiWidth - $script:TagSlotWidth
-    $script:SubWidth     = $script:ContentWidth - 3
+    Update-UiWidth
 
     try {
         if ($Host.Name -ne 'ConsoleHost' -or [Console]::IsOutputRedirected) { return }
@@ -1406,6 +1537,219 @@ namespace MacroDetector {
     }
 }
 
+function New-ScanStats {
+    return @{
+        Timer = [Diagnostics.Stopwatch]::StartNew()
+        Bound = [Collections.Generic.List[string]]::new()
+        GHub = 0; Files = 0; History = 0; Usn = 0; Volumes = 0
+        Deleted = @{}; Modified = @{}; Possible = @{}; Config = @{}
+        Rows = [Collections.Generic.List[object]]::new()
+        Collect = $false
+
+
+        References = 0; Assignments = @(); Checks = @(); Limits = @(); Section = ''
+    }
+}
+$script:Stats = New-ScanStats
+
+function Write-SummaryItem([string]$Badge, [string]$Body) {
+    $Body = Protect-ScanText $Body
+    $indent = $script:TagSlotWidth
+    if ($script:LastSummaryLabel -and $script:LastSummaryLabel -ne $Badge) { Write-UiRaw '' -NewLine }
+    $script:LastSummaryLabel = $Badge
+    $kind = switch ($Badge) {
+        'DELETED' { 'PillAlert' }
+        'LIMITED' { 'SkyBold' }
+        'BOUND' { 'VerdictRv' }
+        'POSSIBLE' { 'SkyBold' }
+        'REVIEW' { 'SkyBold' }
+        'MODIFIED' { 'SkyBold' }
+        'FOUND' { 'Device' }
+        default { 'PassiveTxt' }
+    }
+    $mark = if ($kind -eq 'SkyBold') { $script:GlyphSquare } else { $script:GlyphDot }
+    $first = $true
+    if ($script:UiWidth -lt 38) {
+        $indent = $Badge.Length + 4
+    }
+    foreach ($line in @(Wrap-UiText $Body ($script:UiWidth-$indent))) {
+        Write-Margin
+        if ($first) { Write-TagSlot $Badge $mark $kind $kind $indent }
+        else { Write-UiRaw (' ' * $indent) }
+        Write-UiToken $line $(if ($Badge -eq 'BOUND') {'SnowBold'} else {'CoolMist'}) -NewLine
+        $first = $false
+    }
+}
+
+function Test-ScanTime($At) {
+    if ($null -eq $At) { return $false }
+    return ((!$script:WindowStart -or $At -ge $script:WindowStart) -and
+            (!$script:WindowEnd -or $At -le $script:WindowEnd))
+}
+
+# Order by real timestamps, not localized text. Stable keys resolve equal dates.
+function Get-EventOrder {
+    @{Expression={if ($_.At) { $_.At.ToUniversalTime().Ticks } else { [long]::MinValue }};Descending=$true}
+    @{Expression={$_.Sequence};Descending=$true}
+    @{Expression={$_.Index};Descending=$false}
+}
+
+function Write-OrderedRows {
+    # Only buffer one section. Dates come first, then undated rows in their original order.
+    $s = $script:Stats
+    if (!$s.Rows.Count) { return }
+    $collect = $s.Collect
+    $s.Collect = $false
+    try {
+        foreach ($row in ($s.Rows | Sort-Object -Property @(Get-EventOrder))) {
+            $params = $row.Params
+            Write-Row @params
+        }
+    } finally {
+        $s.Rows.Clear()
+        $s.Collect = $collect
+    }
+}
+
+function Save-UsnChange($EventItem) {
+    if (!(Test-ScanTime $EventItem.LastTime)) { return }
+    $bucket = $script:Stats
+    $category = $EventItem.MatchCategory
+    $mask = $EventItem.CombinedReasons
+    if ($category -eq 'SuiteConfig' -and [IO.Path]::GetExtension($EventItem.FileName) -in $MacroScriptExtensions) {
+        $category = 'MacroScript'
+    }
+    if ($mask -band 0x200) { $action = 'Deleted' }
+    elseif (($mask -band 7) -and !($mask -band 0x100)) { $action = 'Modified' }
+    else { return }
+    $key = $EventItem.FullPath
+    $kind = switch ($category) {
+        'MacroScript' {
+            if ($EventItem.FileName -match '\.(ahk|au3)$') { 'Script' }
+            elseif ($EventItem.FileName -match '\.(cueprofile|rewasd|mg|xmbcs|xmbs|pr0)$') { 'Profile' }
+            else { 'Macro file candidate' }
+        }
+        'VendorFile' { 'Profile' }
+        'MacroPrefetchDeleted' { 'Prefetch file' }
+        'SuiteConfig' { 'Config' }
+        default { return }
+    }
+    # Preserve distinct events. Only the expanded summary groups repeated changes.
+    $target = if ($kind -eq 'Config') { 'Config' } else { $action }
+    $changeKey="$action|$key|$($EventItem.LastTime.Ticks)|$($EventItem.Sequence)"
+    if ($bucket[$target].ContainsKey($changeKey)) { return }
+    $label = if ($target -eq 'Config') { $action } else { $kind }
+    $bucket[$target][$changeKey] = [pscustomobject]@{
+        At = $EventItem.LastTime
+        Sequence = $EventItem.Sequence
+        Text = "$label · $key"
+    }
+}
+
+function Save-GHubChanges($Timeline, $Names, [bool]$Resolved, [datetime]$Since) {
+    if (!$Timeline.Success -or $script:Windowed) { return }
+    foreach ($macro in $Timeline.Macros) {
+        $key = if ($macro.Key) { $macro.Key } else { $macro.Name }
+        $desc = 'G HUB macro "{0}"' -f $macro.Name
+        if ($macro.Duplicate) { $desc += " · $key" }
+        if ($macro.Edited -or ($macro.EditedAt -and $macro.EditedAt -ge $Since)) {
+            $script:Stats.Possible["edit|$key"] = [pscustomobject]@{At=$macro.EditedAt; Text="$desc modified"}
+        }
+        if ($Resolved -and !$macro.Active -and !$Names.ContainsKey($key) -and
+            ($macro.Removed -or ($macro.DeletedAt -and $macro.DeletedAt -ge $Since))) {
+            $script:Stats.Possible["delete|$key"] = [pscustomobject]@{At=$macro.DeletedAt; Text="$desc deleted or renamed"}
+        }
+    }
+}
+
+function Write-ChangeSummary {
+    $s = $script:Stats
+    if (!$s.Volumes) {
+        Write-SummaryItem 'HISTORY' 'USN unavailable · file deletions and edits not checked'
+    } elseif (!$s.Deleted.Count -and !$s.Modified.Count -and !$s.Config.Count -and !($s.Limits -like 'USN*')) {
+        Write-SummaryItem 'HISTORY' 'No matching script or profile deletions or edits in available USN records'
+    }
+    $changes=[Collections.Generic.List[object]]::new()
+    $seen=@{}
+    foreach ($key in 'Deleted','Modified','Possible','Config') {
+        foreach ($item in $s[$key].Values) {
+            $id="$key|$($item.Text)"
+            if ($AllMatches -and $key -ne 'Possible' -and $seen.ContainsKey($id)) {
+                $saved=$seen[$id]
+                $saved.Count++
+                if ($item.At -gt $saved.At -or ($item.At -eq $saved.At -and $item.Sequence -gt $saved.Sequence)) {
+                    $saved.At=$item.At
+                    $saved.Sequence=$item.Sequence
+                }
+                continue
+            }
+            $row=[pscustomobject]@{At=$item.At; Sequence=[long]$item.Sequence; Index=$id; Kind=$key; Text=$item.Text; Count=1}
+            $seen[$id]=$row
+            $changes.Add($row)
+        }
+    }
+    $shown=@{}; $more=0
+    foreach ($row in ($changes | Sort-Object -Property @(Get-EventOrder))) {
+        if (!$AllMatches -and $shown[$row.Kind] -ge 3) { $more++; continue }
+        $shown[$row.Kind]++
+        $stamp=if ($row.At) { $row.At.ToString('dd.MM.yyyy HH:mm:ss',[cultureinfo]::InvariantCulture) } else { 'Time unknown' }
+        if ($row.Count -gt 1) { $stamp += " · latest of $($row.Count) events" }
+        Write-SummaryItem $row.Kind.ToUpperInvariant() "$stamp · $($row.Text)"
+    }
+    if ($more) { Write-SummaryItem 'MORE' "$more more · use -AllMatches" }
+    if ($s.Possible.Count) { Write-UiPair 'G HUB WAL · changes cannot be dated to this session' '' 2 'Steel' }
+}
+
+function Write-ScanSummary([bool]$IsAdmin) {
+    $s = $script:Stats
+    $s.Timer.Stop()
+    $script:Stats.Section = '07'
+
+    Update-UiWidth
+    Write-UiRaw '' -NewLine
+    Write-UiRaw '' -NewLine
+    Write-Divider -Bright
+    Write-UiRaw '' -NewLine
+    $script:LastSummaryLabel = ''
+    $summaryStyle = if (!$s.Volumes -or $s.References -or $s.Usn -or $s.Checks.Count -or $s.Limits.Count -or $s.Bound.Count -or
+
+                         $s.GHub -or $s.Files -or $s.History -or $s.Possible.Count -or $s.Modified.Count -or $s.Config.Count -or !$IsAdmin) {
+        'VerdictRv'
+    } else { 'VerdictOk' }
+    $elapsed = '{0:0.0} s' -f $s.Timer.Elapsed.TotalSeconds
+    Write-Margin
+    Write-UiToken ' Summary ' $summaryStyle
+    Write-UiRaw (' ' * [Math]::Max(2,($script:UiWidth-9-$elapsed.Length)))
+    Write-UiToken $elapsed 'Steel' -NewLine
+    Write-UiRaw '' -NewLine
+    if ($s.Bound.Count) {
+        $limit = if ($AllMatches) { $s.Bound.Count } else { 3 }
+        foreach ($line in ($s.Bound | Select-Object -First $limit)) { Write-SummaryItem 'BOUND' $line }
+        if ($s.Bound.Count -gt $limit) { Write-SummaryItem 'MORE' "$($s.Bound.Count-$limit) more saved assignments" }
+    }
+    $executions = if (!$IsAdmin -or $s.PrefetchUnavailable) { 'execution records unavailable' }
+                  else { "execution records $($s.History)" }
+    $parts = @("G HUB macros $($s.GHub)", "other items $($s.Files)", $executions)
+    if ($s.References) { $parts += "references $($s.References)" }
+    foreach ($assignment in $s.Assignments) { Write-SummaryItem $assignment.State $assignment.Text }
+    if ($s.Bound.Count) { Write-UiPair 'Saved assignments · in-game use unknown' '' 2 'Steel' }
+    Write-SummaryItem 'FOUND'  ($parts -join ' · ')
+    Write-ChangeSummary
+
+    if ($s.Checks.Count) {
+        Write-SummaryItem 'REVIEW' (($s.Checks | Select-Object -Unique) -join ' · ')
+    }
+    if ($s.Limits.Count -or !$IsAdmin) {
+        $reason = ($s.Limits | Select-Object -Unique) -join ' · '
+        if ($reason) { Write-SummaryItem 'LIMITED' $reason }
+        if (!$IsAdmin) {
+            Write-UiRaw '' -NewLine
+            Write-UiPair 'Run PowerShell as Administrator for a full scan.' '' 0 'SnowBold'
+        }
+    }
+    Write-UiRaw '' -NewLine
+}
+
 function Write-UiToken {
     param(
         [string]$Text,
@@ -1413,6 +1757,14 @@ function Write-UiToken {
         [switch]$NewLine
     )
     if ($null -eq $Text) { $Text = '' }
+    $Text = $Text -replace '[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]', ' '
+    if ($Token -eq 'Badge') {
+        $label = $Text.Trim()
+        # Keep text output legible even when the file is redirected.
+        if (!$script:UseVt -and [Console]::IsOutputRedirected) { $Text = "[$label]" }
+        else { $Text = " $label " }
+        $Token = if ($label -eq 'OK') { 'VerdictOk' } else { 'VerdictRv' }
+    }
     $t = $script:Theme[$Token]
     if (-not $t) { $t = $script:Theme['Snow'] }
 
@@ -1447,36 +1799,6 @@ function Write-Margin {
     Write-UiRaw (' ' * $script:MarginLeft)
 }
 
-function Write-TagSlot {
-    param(
-        [string]$Tag,
-        [string]$Glyph = '',
-        [string]$GlyphToken = 'Sky',
-        [string]$Token = 'Sky',
-        [switch]$AsPill
-    )
-    $clean = Truncate-UiText $Tag $script:TagMaxWidth
-    if ($AsPill) {
-        $pill = " $clean "
-        $pad  = [Math]::Max(2, $script:TagSlotWidth - $pill.Length)
-        Write-UiToken -Text $pill -Token $Token
-        Write-UiRaw (' ' * $pad)
-    } else {
-        $prefixLen = if ($Glyph) { 2 } else { 0 }
-        $pad = [Math]::Max(2, $script:TagSlotWidth - $prefixLen - $clean.Length)
-        if ($Glyph) { Write-UiToken -Text "$Glyph " -Token $GlyphToken }
-        Write-UiToken -Text $clean -Token $Token
-        Write-UiRaw (' ' * $pad)
-    }
-}
-
-function Truncate-UiText([string]$Text, [int]$MaxLen) {
-    if ([string]::IsNullOrEmpty($Text) -or $MaxLen -le 0) { return '' }
-    if ($Text.Length -le $MaxLen) { return $Text }
-    if ($MaxLen -le 3) { return $Text.Substring(0, $MaxLen) }
-    return $Text.Substring(0, $MaxLen - 3).TrimEnd() + '...'
-}
-
 function Wrap-UiText([string]$Text, [int]$MaxLen) {
     $lines = [Collections.Generic.List[string]]::new()
     if ([string]::IsNullOrEmpty($Text) -or $MaxLen -le 4) { return @() }
@@ -1485,7 +1807,7 @@ function Wrap-UiText([string]$Text, [int]$MaxLen) {
     while ($rem.Length -gt $MaxLen) {
         if ($isPath) {
             $sep = [Math]::Max($rem.LastIndexOf('\', $MaxLen - 1), $rem.LastIndexOf('/', $MaxLen - 1))
-            if ($sep -ge [int]($MaxLen * 0.3)) {
+            if ($sep -ge 0 -and ($sep -ge [int]($MaxLen * 0.3) -or $rem.Length-$sep-1 -le $MaxLen)) {
                 $lines.Add($rem.Substring(0, $sep + 1))
                 $rem = $rem.Substring($sep + 1)
                 continue
@@ -1503,46 +1825,39 @@ function Wrap-UiText([string]$Text, [int]$MaxLen) {
             $rem = $rem.Substring($sep + 1)
             continue
         }
-        $lines.Add($rem.Substring(0, $MaxLen))
-        $rem = $rem.Substring($MaxLen)
+        # Keep a short extension and the tail of a long filename together.
+        $take = $MaxLen
+        if ($isPath -and $rem.Length -lt $MaxLen+8 -and $MaxLen -ge 16) { $take = $rem.Length-8 }
+        $lines.Add($rem.Substring(0, $take))
+        $rem = $rem.Substring($take)
     }
     if ($rem.Length -gt 0) { $lines.Add($rem) }
     return $lines.ToArray()
 }
 
-function Add-High {
-    param(
-        [string]$Tag,
-        [string]$Title,
-        [string]$Detail = '',
-        [string]$Time = '',
-        [string]$Key = '',
-        [int]$Priority = 1
-    )
-    $item = [PSCustomObject]@{
-        Tag      = $Tag
-        Title    = $Title
-        Detail   = $Detail
-        Time     = $Time
-        Priority = $Priority
-    }
-    if ($Key) {
-        $k = $Key.ToUpperInvariant()
-        if ($script:HighByKey.ContainsKey($k)) {
-            $existing = $script:HighByKey[$k]
-            if ($Priority -gt $existing.Priority) {
-                $idx = $script:HighFindings.IndexOf($existing)
-                if ($idx -ge 0) { $script:HighFindings[$idx] = $item }
-                $script:HighByKey[$k] = $item
-            }
-            return
+function Write-UiPair {
+    param([string]$Left,[string]$Right,[int]$Indent,[string]$LeftStyle='Snow',[string]$RightStyle='Steel')
+    $available = $script:UiWidth - $Indent
+    $pad = ' ' * ($script:MarginLeft + $Indent)
+    $lines = @(Wrap-UiText $Left $available)
+    if (!$lines.Count) { $lines = @('') }
+    $inline = $Right -and $lines.Count -eq 1 -and ($Left.Length + 3 + $Right.Length -le $available)
+    foreach ($line in $lines) {
+        Write-UiRaw $pad
+        Write-UiToken $line $LeftStyle
+        if ($inline) {
+            Write-UiRaw (' ' * ($available-$line.Length-$Right.Length))
+            Write-UiToken $Right $RightStyle
         }
-        $script:HighByKey[$k] = $item
+        Write-UiRaw '' -NewLine
     }
-    $script:HighFindings.Add($item)
+    if ($Right -and !$inline) {
+        foreach ($line in @(Wrap-UiText $Right $available)) {
+            Write-UiRaw $pad
+            Write-UiToken $line $RightStyle -NewLine
+        }
+    }
 }
-
-function Add-Med([string]$Msg) { $script:MedFindings.Add($Msg) }
 
 function Write-Divider {
     param([switch]$Bright)
@@ -1552,101 +1867,238 @@ function Write-Divider {
 
 function Write-Section {
     param([string]$Num, [string]$Title, [string]$Meta = '')
+    if ($script:Stats.Collect) { Write-OrderedRows }
+    $script:Stats.Section = $Num
+    Update-UiWidth
     $script:PrevHadSubs = $false
     $script:SecRowCount = 0
 
     Write-UiRaw '' -NewLine
     Write-UiRaw '' -NewLine
-    $metaDisp = Truncate-UiText $Meta 36
-    $rightExt = if ($metaDisp) { 2 + $metaDisp.Length } else { 0 }
-    $maxTitle = $script:UiWidth - $Num.Length - 3 - 2 - 4 - $rightExt
-    $tDisp    = Truncate-UiText $Title ([Math]::Max(8, $maxTitle))
-    $ruleLen  = [Math]::Max(4, $script:UiWidth - $Num.Length - 3 - $tDisp.Length - 2 - $rightExt)
-
+    $remaining = $script:UiWidth - $Num.Length - 3 - $Title.Length
+    $inline = $Meta -and $remaining -ge ($Meta.Length + 8)
+    $ruleLen = $remaining - 2
+    if ($inline) { $ruleLen -= 2 + $Meta.Length }
     Write-Margin
-    Write-UiToken -Text $Num -Token 'SecNum'
+    Write-UiToken $Num 'SecNum'
     Write-UiRaw '   '
-    Write-UiToken -Text $tDisp -Token 'SnowBold'
-    Write-UiRaw '  '
-    Write-UiToken -Text ($script:GlyphRule * $ruleLen) -Token 'Rail'
-    if ($metaDisp) {
+    Write-UiToken $Title 'SnowBold'
+    if ($ruleLen -ge 4) {
         Write-UiRaw '  '
-        Write-UiToken -Text $metaDisp -Token 'Steel' -NewLine
-    } else {
-        Write-UiRaw '' -NewLine
+        Write-UiToken ($script:GlyphRule * $ruleLen) 'Rail'
+    }
+    if ($inline) {
+        Write-UiRaw '  '
+        Write-UiToken $Meta 'Steel'
     }
     Write-UiRaw '' -NewLine
+    if ($Meta -and !$inline) { Write-UiPair $Meta '' 5 'Steel' }
+    Write-UiRaw '' -NewLine
+}
+
+function Write-TagSlot([string]$Tag, [string]$Glyph, [string]$GlyphToken, [string]$Token, [int]$Width) {
+    if ($Token -in 'PillAlert','VerdictRv','VerdictOk','VerdictHi') {
+        Write-UiToken " $Tag " $Token
+    } else {
+        Write-UiToken "$Glyph " $GlyphToken
+        Write-UiToken $Tag $Token
+    }
+    if ($Width -gt ($Tag.Length+2)) { Write-UiRaw (' ' * ($Width-$Tag.Length-2)) }
+}
+
+function Get-UsnLabelWidth {
+    if ($script:UiWidth -ge 78) { return 20 }
+    return $script:TagSlotWidth
+}
+
+function Protect-ScanText([string]$Text) {
+    if (!$ShowPrivate) {
+        $Text = $Text -replace '(?i)[a-z]:[\\/]+Users[\\/]+[^\\/\r\n]+(?=[\\/]|$)', '%USERPROFILE%'
+    }
+    return $Text
 }
 
 function Write-Row {
     param(
-        [ValidateSet('high', 'review', 'active', 'clean', 'passive')]
+        [ValidateSet('high','review','active','clean','passive')]
         [string]$Severity = 'active',
         [string]$Tag,
         [string]$Title,
         [string]$Right = '',
         [string]$RightToken = '',
         [array]$SubLines = @(),
-        [switch]$SpaceBefore
+        [switch]$SpaceBefore,
+        [switch]$Highlight,
+        [Nullable[datetime]]$At,
+        [long]$Sequence=0,
+        [switch]$DayOnly,
+        [switch]$Undated
     )
-    $validSubs = [Collections.Generic.List[hashtable]]::new()
-    if ($SubLines -and $SubLines.Count -gt 0) {
-        foreach ($sub in $SubLines) {
-            if ($null -eq $sub) { continue }
-            if ($sub -is [string]) {
-                if ($sub.Trim()) { $validSubs.Add(@{ Text = $sub; Token = 'CoolMist' }) }
-            } elseif ($sub.Text -and ([string]$sub.Text).Trim()) {
-                $validSubs.Add(@{ Text = [string]$sub.Text; Token = $(if ($sub.Token) { [string]$sub.Token } else { 'CoolMist' }) })
-            }
-        }
+    $s = $script:Stats
+    if ($s.Collect) {
+
+        if ($At) {
+            if (!(Test-ScanTime $At)) { return }
+
+            if ($Right) { $Title += " · $Right" }
+            $fmt=if ($DayOnly) { 'dd.MM.yyyy' } else { 'dd.MM.yyyy HH:mm:ss' }
+            $Right=$At.ToString($fmt,[cultureinfo]::InvariantCulture)
+        } elseif ($Undated -and $script:Windowed) { return }
+        $params=@{Severity=$Severity; Tag=$Tag; Title=$Title; Right=$Right; RightToken=$RightToken;
+            SubLines=$SubLines; Highlight=$Highlight.IsPresent; SpaceBefore=$SpaceBefore.IsPresent}
+        $s.Rows.Add([pscustomobject]@{At=$At;Sequence=$Sequence;Index=$s.Rows.Count;Params=$params})
+        return
     }
 
-    if ($script:SecRowCount -gt 0 -and ($SpaceBefore -or $script:PrevHadSubs -or $validSubs.Count -gt 0)) {
+    if ($Tag -in 'skipped','limited','partial') {
+        $area = switch ($s.Section) {
+            '01' { 'PF files' }
+            '04' { 'Process details' }
+            '05' { 'USN' }
+            '06' { 'Config files' }
+
+            default { $Title }
+        }
+        if ($area -notin $s.Limits) { $s.Limits += $area }
+    }
+
+    if ($Severity -in 'review','high' -and $s.Section -in '02','03','04') {
+        $area = switch ($s.Section) { '02' {'Devices'} '03' {'Installed software'} '04' {'Processes'} }
+        if ($area -notin $s.Checks) { $s.Checks += $area }
+    }
+    $Title = Protect-ScanText $Title
+    $details = @($SubLines | Where-Object { if ($_ -is [string]) { $_.Trim() } else { $_.Text } })
+    $spaced = $s.Section -in '05','06'
+    if ($script:SecRowCount -gt 0 -and ($spaced -or $SpaceBefore -or $script:PrevHadSubs -or $details.Count)) {
         Write-UiRaw '' -NewLine
     }
+    $script:SecRowCount++
+    $script:PrevHadSubs = $details.Count -gt 0
+    $label = switch ($Tag) {
+        'pf' { 'Prefetch' }
+        'pf-del' { 'PF deleted' }
 
-    switch ($Severity) {
-        'high'    { $pill = $true;  $glyph = '';                  $gTok = 'Sky';      $tTok = 'PillAlert'; $hTok = 'SnowBold';   $rDef = 'AlertTime'  }
-        'review'  { $pill = $false; $glyph = $script:GlyphSquare; $gTok = 'Sky';      $tTok = 'SkyBold';   $hTok = 'Snow';       $rDef = 'ReviewTime' }
-        'active'  { $pill = $false; $glyph = $script:GlyphDot;    $gTok = 'Device';   $tTok = 'Device';    $hTok = 'Snow';       $rDef = 'Steel'      }
-        'clean'   { $pill = $false; $glyph = $script:GlyphDot;    $gTok = 'CleanIce'; $tTok = 'CleanIce';  $hTok = 'CoolMist';   $rDef = 'Steel'      }
-        default   { $pill = $false; $glyph = $script:GlyphDot;    $gTok = 'Passive';  $tTok = 'Passive';   $hTok = 'PassiveTxt'; $rDef = 'Steel'      }
+        '—' { 'None' }
+        default { if ($Tag) { $Tag.Substring(0,1).ToUpperInvariant()+$Tag.Substring(1) } else { '' } }
+    }
+    $rowStyle = if ($Highlight) { 'high' } else { $Severity }
+    switch ($rowStyle) {
+        'high'    { $glyph = '';                  $gTok = 'Sky';      $tTok = 'PillAlert'; $hTok = 'SnowBold';   $rDef = 'AlertTime'  }
+        'review'  { $glyph = $script:GlyphSquare; $gTok = 'Sky';      $tTok = 'SkyBold';   $hTok = 'Snow';       $rDef = 'ReviewTime' }
+        'active'  { $glyph = $script:GlyphDot;    $gTok = 'Device';   $tTok = 'Device';    $hTok = 'Snow';       $rDef = 'Steel'      }
+        'clean'   { $glyph = $script:GlyphDot;    $gTok = 'CleanIce'; $tTok = 'CleanIce';  $hTok = 'CoolMist';   $rDef = 'Steel'      }
+        default   { $glyph = $script:GlyphDot;    $gTok = 'Passive';  $tTok = 'Passive';   $hTok = 'PassiveTxt'; $rDef = 'Steel'      }
     }
     if (-not $RightToken) { $RightToken = $rDef }
 
-    $rightDisp = if ($Right) { Truncate-UiText $Right 32 } else { '' }
-
-    Write-Margin
-    Write-TagSlot -Tag $Tag -Glyph $glyph -GlyphToken $gTok -Token $tTok -AsPill:$pill
-
-    if ($rightDisp) {
-        $maxTitle  = $script:ContentWidth - $rightDisp.Length - 2
-        $titleDisp = Truncate-UiText $Title $maxTitle
-        $pad       = [Math]::Max(2, $script:ContentWidth - $titleDisp.Length - $rightDisp.Length)
-        Write-UiToken -Text $titleDisp -Token $hTok
-        Write-UiRaw (' ' * $pad)
-        Write-UiToken -Text $rightDisp -Token $RightToken -NewLine
-    } else {
-        Write-UiToken -Text (Truncate-UiText $Title $script:ContentWidth) -Token $hTok -NewLine
+    $nameStyle = $hTok
+    $indent = [Math]::Max($script:TagSlotWidth,$label.Length+4)
+    if ($spaced -and $script:UiWidth -ge 78) {
+        $slot = if ($s.Section -eq '05') { Get-UsnLabelWidth } else { 17 }
+        $indent = [Math]::Max($indent,$slot)
     }
-
-    if ($validSubs.Count -gt 0) {
-        $indent = ' ' * ($script:MarginLeft + $script:TagSlotWidth)
-        for ($i = 0; $i -lt $validSubs.Count; $i++) {
-            $isLast  = ($i -eq $validSubs.Count - 1)
-            $branch  = if ($isLast) { "$($script:GlyphCorner)$($script:GlyphRule) " } else { "$($script:GlyphTee)$($script:GlyphRule) " }
-            $cont    = if ($isLast) { '   ' } else { "$($script:GlyphPipe)  " }
-            $wrapped = @(Wrap-UiText $validSubs[$i].Text $script:SubWidth)
-            for ($k = 0; $k -lt $wrapped.Count; $k++) {
-                Write-UiRaw $indent
-                Write-UiToken -Text $(if ($k -eq 0) { $branch } else { $cont }) -Token 'Rail'
-                Write-UiToken -Text $wrapped[$k] -Token $validSubs[$i].Token -NewLine
+    if ($s.Section -eq '06' -and $details.Count) { $nameStyle = 'SnowBold' }
+    if ($s.Section -eq '05' -and $Tag -eq 'created') { $tTok = 'FieldBold' }
+    $body = $script:UiWidth - $indent
+    $stack = $body -lt 24
+    # Keep a time or a status on the first line. Let a long path wrap under the title.
+    $pathRow = $Title -match '^(?:[A-Za-z]:\\|\\\\)'
+    if ($Title.Length -gt $body) { $Title = $Title -replace '  +·  +',' · ' }
+    if ($RightToken -eq 'Badge') {
+        # A filled final cell can color the rest of a line in legacy Console Host.
+        # Put the badge before the value so ordinary text always follows it.
+        $badgeWidth = $Right.Trim().Length + 4
+        $narrow = $body - $badgeWidth -lt 20
+        Write-Margin
+        if ($narrow) {
+            Write-TagSlot $label $glyph $gTok $tTok 0
+            Write-UiRaw '' -NewLine
+            $indent = 2
+            Write-UiRaw (' ' * ($script:MarginLeft + $indent))
+        } else {
+            Write-TagSlot $label $glyph $gTok $tTok $indent
+        }
+        Write-UiToken $Right 'Badge'
+        Write-UiRaw '  '
+        $textColumn = $indent + $badgeWidth
+        $first = $true
+        foreach ($line in @(Wrap-UiText $Title ($script:UiWidth - $textColumn))) {
+            if (!$first) { Write-UiRaw (' ' * ($script:MarginLeft + $textColumn)) }
+            Write-UiToken $line $nameStyle -NewLine
+            $first = $false
+        }
+        if ($first) { Write-UiToken '—' $nameStyle -NewLine }
+    } elseif ($stack) {
+        Write-Margin
+        Write-TagSlot $label $glyph $gTok $tTok 0
+        Write-UiRaw '' -NewLine
+        Write-UiPair $Title $Right 2 $nameStyle $RightToken
+        $indent = 2
+    } else {
+        $available = $body - $Right.Length - 3
+        $inline = $Right -and ($Title.Length -le $available -or
+            ($available -ge 28 -and ($pathRow -or $s.Section -in '01','04','05','06')))
+        $headline = @(Wrap-UiText $Title $(if ($inline) { $available } else { $body }))
+        if (!$headline.Count) { $headline = @('') }
+        Write-Margin
+        Write-TagSlot $label $glyph $gTok $tTok $indent
+        for ($i=0; $i -lt $headline.Count; $i++) {
+            if ($i) { Write-UiRaw (' ' * ($script:MarginLeft+$indent)) }
+            Write-UiToken $headline[$i] $nameStyle
+            if ($inline -and !$i) {
+                Write-UiRaw (' ' * ($body-$headline[$i].Length-$Right.Length))
+                Write-UiToken $Right $RightToken
             }
+            Write-UiRaw '' -NewLine
+        }
+        if ($Right -and !$inline) {
+            Write-UiPair $Right '' $indent $RightToken
         }
     }
 
-    $script:SecRowCount++
-    $script:PrevHadSubs = ($validSubs.Count -gt 0)
+    $isMacro = $Tag -eq 'macro' -and $Title -match 'Logitech G HUB'
+    $roomy = $spaced -and $script:UiWidth -ge 64
+    $railStyle = if ($spaced) { 'DetailRail' } else { 'Rail' }
+    if ($spaced -and $details.Count) { Write-UiRaw '' -NewLine }
+    for ($i=0; $i -lt $details.Count; $i++) {
+        $detail = $details[$i]
+        $last = $i -eq ($details.Count-1)
+        $branch = if ($last) { "$($script:GlyphCorner)$($script:GlyphRule) " } else { "$($script:GlyphTee)$($script:GlyphRule) " }
+        $cont = if ($last) { '   ' } else { "$($script:GlyphPipe)  " }
+        if ($roomy) { $branch += '  '; $cont += '  ' }
+        $value = if ($detail -is [string]) { $detail } else { [string]$detail.Text }
+        $value = Protect-ScanText $value
+        $style = if ($detail.Token) { $detail.Token } else { 'CoolMist' }
+        $prefix = ''
+        $col = $indent
+        if ($isMacro -and $value -match '^(Trigger|Output|Profile|Mode|Actions)\s{2,}(.+)$') {
+            $prefix = $Matches[1].PadRight($(if ($roomy) { 12 } else { 10 }))
+            $value = $Matches[2]
+            if ($prefix.Trim() -eq 'Trigger') { $style = 'SnowBold' }
+        } elseif ($value -match '^(?:[A-Za-z]:\\|\\\\)') {
+            $style = if ($spaced) { 'PassiveTxt' } else { 'Steel' }
+            if ($value.Length -gt ($script:UiWidth-$indent-$branch.Length)) { $col = 2 }
+        }
+        if (($script:UiWidth-$col-$branch.Length-$prefix.Length) -lt 20) { $col=2 }
+        if ($isMacro -and $i -gt 0) {
+            if ($col -eq $prevCol) {
+                Write-UiRaw (' ' * ($script:MarginLeft+$col))
+                Write-UiToken $script:GlyphPipe $railStyle -NewLine
+            } else { Write-UiRaw '' -NewLine }
+        }
+        $prevCol = $col
+        $max = $script:UiWidth-$col-$branch.Length-$prefix.Length
+        $first = $true
+        foreach ($line in @(Wrap-UiText $value $max)) {
+            Write-UiRaw (' ' * ($script:MarginLeft+$col))
+            Write-UiToken $(if ($first) { $branch } else { $cont }) $railStyle
+            if ($prefix) {
+                if ($first) { Write-UiToken $prefix 'FieldBold' } else { Write-UiRaw (' ' * $prefix.Length) }
+            }
+            Write-UiToken $line $style -NewLine
+            $first = $false
+        }
+    }
 }
 
 function Write-Clean {
@@ -1663,58 +2115,315 @@ function Read-InstanceMode {
     while ($true) {
         Write-Margin
         Write-UiToken -Text "$($script:GlyphSquare)  " -Token 'SecNum'
-        Write-UiToken -Text 'in instance?' -Token 'Snow'
-        Write-UiToken -Text ' (y/n): ' -Token 'Steel'
-        $ans = if ([Console]::IsInputRedirected) {
-            $line = [Console]::In.ReadLine()
-            if ($null -eq $line) { return $true }
-            Write-UiToken -Text $line -Token 'CleanIce' -NewLine
-            $line
+        Write-UiToken -Text 'In instance only?' -Token 'SnowBold'
+        Write-UiToken -Text ' (y/n) ' -Token 'Steel'
+        if ([Console]::IsInputRedirected) {
+            $answer = [Console]::In.ReadLine()
+            if ($null -eq $answer) { throw 'Input ended before a y/n answer. Scan cancelled.' }
+            if ($answer -cin 'y','n') { Write-UiToken $answer 'CleanIce' }
+            Write-UiRaw '' -NewLine
+        } elseif ($Host.Name -eq 'ConsoleHost') {
+            $answer = ''
+            while ($true) {
+                $key = [Console]::ReadKey($true)
+                if ($key.Key -eq [ConsoleKey]::Enter) {
+                    Write-UiRaw '' -NewLine
+                    break
+                }
+                if ($key.Key -eq [ConsoleKey]::Backspace -and $answer) {
+                    Write-UiRaw ([string][char]8 + ' ' + [char]8)
+                    $answer = ''
+                } elseif (!$answer -and [string]$key.KeyChar -cin 'y','n') {
+                    $answer = [string]$key.KeyChar
+                    Write-UiToken $answer 'CleanIce'
+                }
+            }
         } else {
-            Read-Host
+            $answer = Read-Host
+            if ($null -eq $answer) { throw 'Input ended before a y/n answer. Scan cancelled.' }
         }
-        $norm = $ans.Trim().ToLowerInvariant()
-        if ($norm -eq 'y') { return $true }
-        if ($norm -eq 'n') { return $false }
+        if ($answer -ceq 'y') { return $true }
+        if ($answer -ceq 'n') { return $false }
         Write-Margin
-        Write-UiRaw '   '
-        Write-UiToken -Text 'type y (since boot) or n (all history) and press Enter' -Token 'Steel' -NewLine
+        Write-UiToken '   Enter y (since boot) or n (all history).' 'Steel' -NewLine
     }
+}
+
+function Get-StartInfo {
+    $power = 'HKLM:\SYSTEM\CurrentControlSet\Control'
+    $setting = (Get-ItemProperty "$power\Session Manager\Power" -Name HiberbootEnabled -ErrorAction SilentlyContinue).HiberbootEnabled
+    $policy = (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' -Name HiberbootEnabled -ErrorAction SilentlyContinue).HiberbootEnabled
+    $hiber = (Get-ItemProperty "$power\Power" -Name HibernateEnabled -ErrorAction SilentlyContinue).HibernateEnabled
+    $fast = if ($hiber -eq 0) { 'unavailable (hibernation off)' }
+            elseif ($policy -eq 1) { 'on (policy)' }
+            elseif ($setting -eq 1) { 'on' }
+            elseif ($setting -eq 0) { 'off' } else { 'unknown' }
+    $start = $null
+    $kind = 'unknown'
+    try {
+        $event = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Boot'; Id=27} -MaxEvents 1 -ErrorAction Stop
+        $code = (([xml]$event.ToXml()).Event.EventData.Data | Where-Object Name -eq 'BootType').'#text'
+        $kind = switch ($code) {
+            '0' { 'full boot' }
+            '1' { 'fast startup' }
+            '2' { 'hibernate resume' }
+            default { "unknown type ($code)" }
+        }
+        $start = $event.TimeCreated
+    } catch {}
+    $login = $null
+    try { $login = [MacroDetector.V10.SessionClock]::LogonTime() } catch {}
+    if ($login -gt (Get-Date)) { $login = $null }
+    [pscustomobject]@{Fast=$fast; Start=$start; Kind=$kind; Login=$login}
 }
 
 function Write-SessionBar {
     param([bool]$IsAdmin, [DateTime]$BootTime, [bool]$InInstanceOnly)
-
-    $now    = Get-Date
-    $uptime = $now - $BootTime
-    $upStr  = if ($uptime.TotalDays -ge 1) {
-        '{0}d {1}h' -f [int][Math]::Floor($uptime.TotalDays), $uptime.Hours
-    } else {
-        '{0}h {1}m' -f [int][Math]::Floor($uptime.TotalHours), $uptime.Minutes
-    }
-    $modeChip  = if ($SinceMinutes -gt 0) { " last ${SinceMinutes}m " }
-                 elseif ($InInstanceOnly) { ' in instance ' }
-                 else                     { ' all history ' }
-    $privText  = if ($IsAdmin) { 'admin' } else { 'non-admin' }
-    $privTok   = if ($IsAdmin) { 'CleanIce' } else { 'Sky' }
-
-    $bootInfo  = 'boot {0:dd.MM HH:mm} ({1})' -f $BootTime, $upStr
-    $rightLen  = $modeChip.Length + 3 + $privText.Length
-    $maxHost   = $script:UiWidth - 5 - $bootInfo.Length - 2 - $rightLen
-    $hostStr   = Truncate-UiText ("{0}@{1}" -f $env:USERNAME, $env:COMPUTERNAME) ([Math]::Max(8, $maxHost))
-    $leftLen   = $hostStr.Length + 5 + $bootInfo.Length
-    $pad       = [Math]::Max(2, $script:UiWidth - $leftLen - $rightLen)
-
+    $priv = if ($IsAdmin) { 'admin' } else { 'standard user' }
+    $mode = if ($SinceMinutes) { "last $SinceMinutes min" } elseif ($InInstanceOnly) { 'in instance only' } else { 'all history' }
     Write-UiRaw '' -NewLine
     Write-Divider -Bright
+    $up = (Get-Date)-$BootTime
+    $uptime = 'uptime {0}d {1}h {2}m' -f $up.Days,$up.Hours,$up.Minutes
+    $heading = 'macro scanner'
+    $chip = " $mode "
+    $privToken = if ($IsAdmin) { 'CleanIce' } else { 'Sky' }
+    $gap = $script:UiWidth - $heading.Length - $chip.Length - $priv.Length - 3
     Write-Margin
-    Write-UiToken -Text $hostStr -Token 'Snow'
-    Write-UiToken -Text "  $($script:GlyphDot)  " -Token 'Rail'
-    Write-UiToken -Text $bootInfo -Token 'Steel'
-    Write-UiRaw (' ' * $pad)
-    Write-UiToken -Text $modeChip -Token 'ModeChip'
-    Write-UiToken -Text " $($script:GlyphDot) " -Token 'Rail'
-    Write-UiToken -Text $privText -Token $privTok -NewLine
+    Write-UiToken $heading 'SnowBold'
+    if ($gap -lt 2) {
+        Write-UiRaw '' -NewLine
+        Write-Margin
+    } else { Write-UiRaw (' ' * $gap) }
+    Write-UiToken $chip 'ModeChip'
+    if ($chip.Length + $priv.Length + 3 -gt $script:UiWidth) {
+        Write-UiRaw '' -NewLine
+        Write-Margin
+    } else {
+        Write-UiToken " $($script:GlyphDot) " 'Rail'
+    }
+    Write-UiToken $priv $privToken -NewLine
+    Write-UiRaw '' -NewLine
+    $session=@(
+        @{Tag='Logon'; At=$script:StartInfo.Login; Note='current session'}
+        @{Tag='OS start'; At=$script:StartInfo.Start; Note=$script:StartInfo.Kind}
+        @{Tag='Kernel'; At=$BootTime; Note=$uptime}
+    )
+    if ($InInstanceOnly -or $SinceMinutes) {
+        $boundary=$session | Where-Object { $_.At -eq $script:WindowStart } | Select-Object -First 1
+        if ($boundary) { $boundary.Note += ' · scan start' }
+        else { $session+=@{Tag='From'; At=$script:WindowStart; Note='scan start'} }
+    }
+    foreach ($row in ($session | Sort-Object -Property @(Get-EventOrder))) {
+        $text=if ($row.At) { $row.At.ToString('dd.MM.yyyy HH:mm:ss') } else { 'unknown' }
+        Write-Row passive $row.Tag $text $row.Note
+    }
+    Write-Row passive 'Fast Boot' $script:StartInfo.Fast 'Windows Fast Startup'
+
+}
+
+function Get-ReviewRules {
+    $docs = @([Environment]::GetFolderPath('MyDocuments'), "$env:USERPROFILE\Documents" | Where-Object { $_ } | Sort-Object -Unique)
+    $local = $env:LOCALAPPDATA
+    $app = $env:APPDATA
+    $x86 = ${env:ProgramFiles(x86)}
+    if (!$x86) { $x86 = $env:ProgramFiles }
+    $base = "$env:USERPROFILE\AppData"
+    $by = @($local,$app,$base | Sort-Object -Unique)
+    $models = foreach ($dir in $docs) {
+        foreach ($model in (Get-ChildItem -LiteralPath $dir -Directory -ErrorAction SilentlyContinue)) {
+            if (!($model.Attributes -band [IO.FileAttributes]::ReparsePoint)) { "$($model.FullName)\MacroDB" }
+        }
+        foreach ($m in 'M711','M715','M15') { "$dir\$m Gaming Mouse\MacroDB" }
+    }
+    @(
+        @{Name='Alienware'; Roots=@("$env:ProgramData\Alienware\AlienWare Command Center\fxmetadata"); Pattern='\.json$'}
+        @{Name='ASUS ROG'; Roots=@($docs | ForEach-Object {"$_\ASUS\ROG\ROG Armoury\common\Macro"}); Pattern='.'; Dirs=1}
+        @{Name='Blackweb'; Roots=@("$env:SystemDrive\Blackweb Gaming AP\config"); Pattern='\.MA32AIY$'}
+        @{Name='Bloody7'; Roots=@("$x86\Bloody7\Bloody7\Data\Mouse","$x86\Bloody7\Data\Mouse"); Pattern='.'; Dirs=1; Only='\\ScriptsMacros(\\|$)'}
+        @{Name='Corsair'; Roots=@($by | ForEach-Object { "$_\Corsair\CUE"; "$_\Corsair\CUE4"; "$_\Corsair\CUE5" }); Pattern='^Config\.cuecfg$'}
+        @{Name='Glorious'; Roots=@($by | ForEach-Object { "$_\BYCOMBO-2\mac" }); Pattern='\.(mcf|mfc)$'}
+        @{Name='CORE DB'; Roots=@("$env:ProgramData\Glorious Core\userdata\guru\data"); Pattern='^(MacroDB|DevicesDb)\.db(-wal)?$'}
+        @{Name='KROM KOLT'; Roots=@("$local\VirtualStore\Program Files (x86)\KROM KOLT\Config","$x86\KROM KOLT\Config"); Pattern='^sequence\.dat$'}
+        @{Name='Logitech'; Roots=@("$app\LGHUB","$local\LGHUB"); Pattern='^windows?-state\.json$'}
+        @{Name='Marvo'; Roots=@("$local\BY-8801-GM917-v108","$env:USERPROFILE\prankedgg\AppData\Local\BY-8801-GM917-v108"); Pattern='.'}
+        @{Name='MotoSpeed'; Roots=@("$x86\MotoSpeed Gaming Mouse\V60\modules","$env:ProgramFiles\MotoSpeed Gaming Mouse\V60\modules"); Pattern='\.bin$'; Dirs=1; DirPattern='^Settings$'}
+        @{Name='Razer'; Roots=@("$local\Razer\RazerAppEngine"); Pattern='background[-_]manager.*(?<!\.gz)(?<!\.zip)$'}
+        @{Name='Redragon'; Roots=@($models); Pattern='\.MSMACRO$'}
+        @{Name='T16 Wired'; Roots=@("$local\By-COMBO"); Pattern='\.dct$'}
+    )
+}
+
+function Get-RazerFields($Object, [string]$Group='', [string]$Scope='', [int]$Depth=0) {
+    if ($Depth -gt 40) { $script:Stats.Limits += 'Razer nesting'; return }
+    if ($Object -is [array]) {
+        foreach ($child in $Object) { Get-RazerFields $child $Group $Scope ($Depth+1) }
+        return
+    }
+    if ($Object -isnot [pscustomobject]) { return }
+    $fields = @()
+    foreach ($field in 'InputID','name','enable','type','deviceId','profileId','layer') {
+        $p = $Object.PSObject.Properties[$field]
+        if ($p -and $null -ne $p.Value -and ($p.Value -is [string] -or $p.Value -is [ValueType])) {
+            $v = [string]$p.Value
+            if ($p.Value -is [bool]) { $v = $v.ToLowerInvariant() }
+            if ($v.Length -gt 80) { $v=$v.Substring(0,80)+'…' }
+            $fields += "$field=$v"
+        }
+    }
+    $context = @($fields | Where-Object { $_ -match '^(deviceId|profileId|layer)=' }) -join ' '
+    if ($context) { $Scope = "$Scope $context".Trim() }
+    $extra = ($fields -join ' ')
+    if ($Scope -and !$extra.Contains($Scope)) { $extra = "$extra $Scope".Trim() }
+    if ($Group) { "$Group · $extra".TrimEnd(' ','·') }
+    foreach ($prop in $Object.PSObject.Properties) {
+        $v = $prop.Value
+        $tag = if ($prop.Name -in 'MacroGroup','Hypershift','Turbo') { $prop.Name } else { '' }
+        if ($v -is [array] -or $v -is [pscustomobject]) {
+            Get-RazerFields $v $tag $Scope ($Depth+1)
+        } elseif ($tag) {
+            if ($tag -eq 'Turbo' -and [string]$v -in 'true','1','false','0') {
+                $tag = if ([string]$v -in 'true','1') {'Turbo=true'} else {'Turbo=false'}
+            } elseif ([string]$v -in 'true','false','0','1') { $tag += "=$v" }
+            "$tag · $extra".TrimEnd(' ','·')
+        } elseif ($v -is [string] -and $v -match '^\s*[\{\[]' -and $v -match 'Turbo|MacroGroup|Hypershift') {
+            try { Get-RazerFields (ConvertFrom-Json -InputObject $v -ErrorAction Stop) '' $Scope ($Depth+1) } catch {}
+        }
+    }
+}
+
+function Get-LogMarkers([string]$Path, $Events=$null) {
+    $stream=$reader=$null
+    $found=@{}
+    try {
+        $stream = [IO.File]::Open($Path,'Open','Read','ReadWrite, Delete')
+        if ($stream.Length -gt 8MB) {
+            [void]$stream.Seek(-8MB,'End')
+            $script:Stats.Limits += 'Razer log tail'
+            'Last 8 MiB only'
+        }
+        $reader=[IO.StreamReader]::new($stream,[Text.Encoding]::UTF8,$true)
+        while ($null -ne ($line=$reader.ReadLine())) {
+            if ($line -notmatch 'turbo|MacroGroup|hypershift') { continue }
+            $when=$null
+            $stamp='no timestamp'
+            if ($line -match '^\s*\[?(\d{4}[-/]\d\d[-/]\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d{1,7})?(?:Z|[+-]\d\d:?\d\d)?)') {
+                $dt=[DateTimeOffset]::MinValue
+                if ([DateTimeOffset]::TryParse($Matches[1].Replace(',','.'),[cultureinfo]::InvariantCulture,[Globalization.DateTimeStyles]::AllowWhiteSpaces,[ref]$dt)) {
+                    $when=$dt.LocalDateTime
+                    $span=if ($when -gt (Get-Date)) {'future timestamp'} elseif (!$script:StartInfo.Login) {'logon unknown'} elseif ($when -ge $script:StartInfo.Login) {'after logon'} else {'before logon'}
+                    $stamp="$($when.ToString('dd.MM.yyyy HH:mm:ss')) · $span"
+                }
+            }
+            if ($when) { if (!(Test-ScanTime $when)) { continue } }
+            elseif ($script:Windowed) { continue }
+            $markers=@()
+            if ($line -match '(\[\s*\{.*\]|\{.*\})') {
+                $json=$Matches[1]
+                if ($json -match '^\[?\s*\{\s*\\"') { $json=$json.Replace('\"','"') }
+                try { $markers=@(Get-RazerFields (ConvertFrom-Json -InputObject $json -ErrorAction Stop)) }
+                catch { $markers=@() }
+            }
+            if (!$markers.Count) {
+                # Unstructured messages never inherit a nearby button or profile.
+                foreach ($m in [regex]::Matches($line,'(?i)\bturbo\b["'']?\s*[:=]\s*["'']?(true|false|1|0)\b|\bMacroGroup\b|\bHypershift\b')) {
+                    $tag=$m.Value
+                    if ($m.Groups[1].Success) { $tag=if ($m.Groups[1].Value -in 'true','1') {'Turbo=true'} else {'Turbo=false'} }
+                    $markers += "$tag · unverified text"
+                }
+            }
+            foreach ($mark in $markers) {
+                $id=if ($when) { "$($when.Ticks)|$mark" } else { "unknown|$mark" }
+                $found[$id]=@{Time=$when;Text="$mark · $stamp";Marker=$mark;Span=$(if ($when) {$span} else {'time unknown'})}
+            }
+        }
+        if (!$found.Count) { 'No matching settings' }
+        else {
+            foreach ($hit in ($found.Values | Sort-Object @{Expression={$_.Time};Descending=$true},@{Expression={$_.Text};Descending=$true})) {
+                if ($null -ne $Events) { $Events.Add([pscustomobject]@{At=$hit.Time;Text=$hit.Marker;Span=$hit.Span;Path=$Path}) }
+                else { $hit.Text }
+            }
+        }
+    } catch { $script:ConfigSkips++; 'Log read incomplete' }
+    finally { if ($reader) { $reader.Dispose() } elseif ($stream) { $stream.Dispose() } }
+}
+
+function Get-ProfileFiles($Rule) {
+    $queue = [Collections.Generic.Queue[string]]::new()
+    $seen = @{}
+    foreach ($root in ($Rule.Roots | Sort-Object -Unique)) {
+        if (!$root) { continue }
+        try { $item = Get-Item -LiteralPath $root -Force -ErrorAction Stop }
+        catch [System.Management.Automation.ItemNotFoundException] { continue }
+        catch { $script:Missed++; continue }
+        if (!$item.PSIsContainer -or ($item.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Offline))) { $script:Missed++; continue }
+        if ($Rule.Dirs -and !$Rule.Only -and !$Rule.DirPattern) { $item }
+        $queue.Enqueue($item.FullName)
+    }
+    while ($queue.Count) {
+        $folder = $queue.Dequeue()
+        if ($seen[$folder]) { continue }
+        $seen[$folder] = $true
+        try {
+            foreach ($item in (Get-ChildItem -LiteralPath $folder -Force -ErrorAction Stop)) {
+                if ($item.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Offline)) { $script:Missed++; continue }
+                if ($item.PSIsContainer) {
+                    $queue.Enqueue($item.FullName)
+                    if (!$Rule.Dirs -or ($Rule.DirPattern -and $item.Name -notmatch $Rule.DirPattern)) { continue }
+                } elseif ($item.Name -notmatch $Rule.Pattern) { continue }
+                if ($Rule.Only -and $item.FullName -notmatch $Rule.Only) { continue }
+                $item
+            }
+        } catch { $script:Missed++ }
+    }
+}
+
+function Add-VendorFiles($Findings) {
+    $known = @{}
+    foreach ($entry in $Findings) { if ($entry.Path) { $known[$entry.Path] = $entry } }
+
+    $razerEvents=[Collections.Generic.List[object]]::new()
+    foreach ($rule in $script:ReviewRules) {
+        $script:Missed = 0
+        $files = @(Get-ProfileFiles $rule | Sort-Object LastWriteTime -Descending)
+        if ($script:Missed) { $script:ConfigSkips += $script:Missed }
+        foreach ($file in $files) {
+            if ($rule.Name -ne 'Razer' -and !(Test-ScanTime $file.LastWriteTime)) { continue }
+
+            $notes = @()
+            if ($rule.Name -eq 'Razer') {
+                $notes += @(Get-LogMarkers $file.FullName $razerEvents)
+                if (!(Test-ScanTime $file.LastWriteTime)) { continue }
+            }
+            if ($rule.Name -eq 'Corsair') {
+                $txt = Read-TextShared $file.FullName
+                if ($null -eq $txt) { $script:ConfigSkips++; $notes += 'File unreadable' }
+                elseif ($txt -match 'RecMouseClicksEnable["'']?\s*(?:[:=>]\s*["'']?)?(true|false|0|1)\b') { $notes += "RecMouseClicksEnable = $($Matches[1]) · recording setting" }
+                elseif ($txt -match 'RecMouseClicksEnable') { $notes += 'RecMouseClicksEnable · value unknown' }
+                else { $notes += 'RecMouseClicksEnable not found' }
+                if ($file.Length -gt 8MB) { $script:Stats.Limits += 'Corsair config'; $notes += 'First 8 MiB only' }
+            }
+            $path = $file.FullName
+            if ($known.ContainsKey($path)) {
+                if ($notes) { $known[$path].Note = (@($known[$path].Note) + $notes) -join ' · ' }
+                continue
+            }
+            $entry = [pscustomobject]@{
+                Kind=$(if ($rule.Name -eq 'Logitech') {'context'} else {'candidate'}); Suite=$rule.Name; Title=$file.Name; Path=$path
+                Spec=$(if ($file.PSIsContainer) {'folder'} else {''})
+                Modified=$file.LastWriteTime; IsRecent=($file.LastWriteTime -ge $script:RecentFrom)
+                Note=($notes -join ' · ')
+            }
+            $Findings.Add($entry)
+            $known[$path]=$entry
+        }
+    }
+    foreach ($row in $razerEvents) {
+        $Findings.Add([pscustomobject]@{
+            Kind='log';Suite='Razer';Title=$row.Text;Path=$row.Path;Modified=$row.At
+            Spec='';Note=$row.Span;IsRecent=($row.At -ge $script:RecentFrom)
+        })
+    }
 }
 
 function Format-Age([DateTime]$Dt) {
@@ -1729,7 +2438,8 @@ function Format-Age([DateTime]$Dt) {
 function Format-UsnReasons([uint32]$Mask) {
     $tags = [Collections.Generic.List[string]]::new()
     if ($Mask -band 0x00000200) { $tags.Add('deleted') }
-    if ($Mask -band 0x00003000) { $tags.Add('renamed') }
+    if ($Mask -band 0x00001000) { $tags.Add('renamed from') }
+    if ($Mask -band 0x00002000) { $tags.Add('renamed to') }
     if ($Mask -band 0x00000100) { $tags.Add('created') }
     if ($Mask -band 0x00000007) { $tags.Add('edited') }
     if ($tags.Count -eq 0) { $tags.Add(('0x{0:X}' -f $Mask)) }
@@ -1739,7 +2449,9 @@ function Format-UsnReasons([uint32]$Mask) {
 function Get-FileHint([string]$FileName, [string]$Category, [bool]$IsDeleted) {
     $ext = [IO.Path]::GetExtension($FileName).ToUpperInvariant()
     $up  = $FileName.ToUpperInvariant()
-    if ($Category -eq 'MacroPrefetchDeleted') { return 'macro prefetch deleted (trace cleanup)' }
+    if ($Category -eq 'VendorFile') { return 'profile file, verify manually' }
+    if ($Category -eq 'UnknownPath') { return 'extension only, unknown path / vendor' }
+    if ($Category -eq 'MacroPrefetchDeleted') { return 'macro prefetch deleted (reason unknown)' }
     switch ($ext) {
         '.AHK'        { return $(if ($IsDeleted) { 'AutoHotkey script deleted' } else { 'AutoHotkey script' }) }
         '.AU3'        { return $(if ($IsDeleted) { 'AutoIt script deleted' } else { 'AutoIt script' }) }
@@ -1753,8 +2465,8 @@ function Get-FileHint([string]$FileName, [string]$Category, [bool]$IsDeleted) {
         '.MG'         { return 'MacroGamer profile' }
         '.CUEPROFILE' { return 'Corsair iCUE profile' }
     }
-    if ($up -eq 'SETTINGS.DB')     { return $(if ($IsDeleted) { 'G HUB database deleted (macro/config wipe)' } else { 'G HUB database changed (macro add/edit/delete)' }) }
-    if ($up -eq 'SETTINGS.DB-WAL') { return $(if ($IsDeleted) { 'G HUB WAL removed (app exit checkpoint or cleanup)' } else { 'G HUB database changed (macro add/edit/delete)' }) }
+    if ($up -eq 'SETTINGS.DB')     { return $(if ($IsDeleted) { 'G HUB · database deleted' } else { 'G HUB · database changed' }) }
+    if ($up -eq 'SETTINGS.DB-WAL') { return $(if ($IsDeleted) { 'G HUB WAL removed (app exit checkpoint or cleanup)' } else { 'G HUB · database changed' }) }
     if ($up -in @('DATABASE.DB', 'DATABASE.DB-WAL', 'GG.DB')) { return $(if ($IsDeleted -and -not $up.EndsWith('-WAL')) { 'SteelSeries GG database deleted' } else { 'SteelSeries GG database changed' }) }
     if ($up -in @('CONFIG.DB', 'CONFIG.DB-WAL', 'CONFIG.CUECFG')) { return $(if ($IsDeleted -and -not $up.EndsWith('-WAL')) { 'Corsair iCUE config deleted' } else { 'Corsair iCUE config changed' }) }
     if ($up -eq 'MACRO.DATA') { return $(if ($IsDeleted) { 'Attack Shark macro file deleted' } else { 'Attack Shark macro file changed' }) }
@@ -1771,7 +2483,15 @@ function Read-TextShared([string]$Path, [int]$MaxBytes = 8388608) {
         $len = [int][Math]::Min($fs.Length, $MaxBytes)
         if ($len -le 0) { return '' }
         $buf = New-Object byte[] $len
-        $read = $fs.Read($buf, 0, $len)
+        $read = 0
+        while ($read -lt $len) {
+            $n = $fs.Read($buf, $read, $len-$read)
+            if (!$n) { return $null }
+            $read += $n
+        }
+        if ($read -ge 3 -and $buf[0] -eq 239 -and $buf[1] -eq 187 -and $buf[2] -eq 191) { return [Text.Encoding]::UTF8.GetString($buf,3,$read-3) }
+        if ($read -ge 2 -and $buf[0] -eq 254 -and $buf[1] -eq 255) { return [Text.Encoding]::BigEndianUnicode.GetString($buf,2,$read-2) }
+        if ($read -ge 2 -and $buf[0] -eq 255 -and $buf[1] -eq 254) { return [Text.Encoding]::Unicode.GetString($buf,2,$read-2) }
         return [Text.Encoding]::UTF8.GetString($buf, 0, $read)
     } catch { return $null }
     finally { if ($fs) { $fs.Dispose() } }
@@ -1834,51 +2554,16 @@ function Resolve-MouseBrand([string]$InstanceId, [string]$Name, [string]$BusDesc
     return @{ Brand = 'Unknown'; IsVirtual = $false }
 }
 
-function Resolve-KnownFolderPath([string]$Path) {
-    if ([string]::IsNullOrEmpty($Path) -or -not $Path.StartsWith('{')) { return $Path }
-    $map = @{
-        '{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}' = [Environment]::GetFolderPath('Desktop')
-        '{374DE290-123F-4565-9164-39C4925E467B}' = (Join-Path $env:USERPROFILE 'Downloads')
-        '{FDD39AD0-238F-46AF-ADB4-6C85480369C7}' = [Environment]::GetFolderPath('MyDocuments')
-        '{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}' = ${env:ProgramFiles(x86)}
-        '{6D809377-6AF0-444B-8957-A3773F02200E}' = $env:ProgramFiles
-        '{905E63B6-C1BF-494E-B29C-65B732D3D21A}' = $env:ProgramFiles
-        '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}' = (Join-Path $env:SystemRoot 'System32')
-        '{D65231B0-B2F1-4857-A4CE-A8E7C6EA7D27}' = (Join-Path $env:SystemRoot 'SysWOW64')
-        '{F38BF404-1D43-42F2-9305-67DE0B28FC23}' = $env:SystemRoot
-        '{5E6C858F-0E22-4760-9AFE-EA3317B67173}' = $env:USERPROFILE
-        '{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}' = $env:LOCALAPPDATA
-        '{3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}' = $env:APPDATA
-        '{625B53C3-AB48-4EC1-BA1F-A1EF4146FC19}' = (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu')
-        '{A77F5D77-2E2B-44C3-A6A2-ABA601054A51}' = (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs')
-        '{0139D44E-6AFE-49F2-8690-3DAFCAE6FFB8}' = (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs')
-    }
-    foreach ($guid in $map.Keys) {
-        if ($Path.StartsWith($guid, [StringComparison]::OrdinalIgnoreCase) -and $map[$guid]) {
-            return $map[$guid] + $Path.Substring($guid.Length)
-        }
-    }
-    return $Path
-}
-
 function Convert-DevicePathToDrive {
     param([string]$DevicePath, [hashtable]$VolumeMap)
     if ([string]::IsNullOrEmpty($DevicePath)) { return $DevicePath }
     foreach ($prefix in $VolumeMap.Keys) {
-        if ($DevicePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+        if ($DevicePath.StartsWith(($prefix + '\'), [StringComparison]::OrdinalIgnoreCase)) {
             return $VolumeMap[$prefix] + $DevicePath.Substring($prefix.Length)
         }
     }
-    if ($DevicePath -match '^\\VOLUME\{[^\}]+\}\\(.+)$') {
-        $rel = $Matches[1]
-        foreach ($drv in [IO.DriveInfo]::GetDrives()) {
-            if ($drv.IsReady -and $drv.DriveType -eq 'Fixed') {
-                $cand = Join-Path $drv.Name $rel
-                if (Test-Path -LiteralPath $cand) { return $cand }
-            }
-        }
-        return 'C:\' + $rel
-    }
+    # Leave an unresolved volume identifier intact. A matching relative path on a
+    # different drive is not evidence that the file came from that drive.
     return $DevicePath
 }
 
@@ -1918,12 +2603,12 @@ function Test-IsPureMacroName([string]$Text) {
 function Invoke-DeviceAudit {
     param([DateTime]$SinceTime, [DateTime]$BootTime)
 
-    $rawDevs = [MacroDetector.NativeEngineV5]::EnumerateInputDevices()
+    $rawDevs = [MacroDetector.V10.NativeEngine]::EnumerateInputDevices()
 
     $byKey = [ordered]@{}
     foreach ($d in $rawDevs) {
         $vp  = if ($d.InstanceId -match '(VID_[0-9A-F]{4}&PID_[0-9A-F]{4})') { $Matches[1] } else { $d.InstanceId }
-        $key = if ($vp -match '^VID_') { $vp } else { "$($d.Kind)|$($d.InstanceId)" }
+        $key = if ($d.ContainerId) { "$vp|$($d.ContainerId)" } else { "$($d.Kind)|$($d.InstanceId)" }
 
         if (-not $byKey.Contains($key)) {
             $byKey[$key] = [PSCustomObject]@{
@@ -1950,27 +2635,22 @@ function Invoke-DeviceAudit {
     }
 
     $devRows = [Collections.Generic.List[PSCustomObject]]::new()
-    $activeCount = 0; $unplugCount = 0; $hotPlugCount = 0
     $installedOem = @(Get-InstalledOemBrands)
 
-    $sorted = $byKey.Values | Sort-Object @{Expression={$_.IsPresent};Descending=$true}, @{Expression={$_.HasMouse};Descending=$true}, @{Expression={$_.LastRemoval};Descending=$true}
+    $sorted = $byKey.Values
     foreach ($m in $sorted) {
         $info          = Resolve-MouseBrand $m.InstanceId $m.Name $m.BusDesc $m.Manufacturer $installedOem
         $label         = if ($m.BusDesc) { $m.BusDesc } else { $m.Name }
         $sessionUnplug = (-not $m.IsPresent) -and $m.LastRemoval -and ($m.LastRemoval -ge $BootTime)
-        $histUnplug    = (-not $m.IsPresent) -and $m.LastRemoval -and ($m.LastRemoval -ge $SinceTime)
-        $hotPlugged    = $m.IsPresent -and $m.LastArrival -and ($m.LastArrival -gt $BootTime.AddMinutes(5))
+        $histUnplug    = (-not $m.IsPresent) -and $m.LastRemoval -and ($m.LastRemoval -ge $SinceTime) -and (Test-ScanTime $m.LastRemoval)
+        $hotPlugged    = $m.IsPresent -and (Test-ScanTime $m.LastArrival) -and ($m.LastArrival -gt $BootTime.AddMinutes(5))
         if (-not $m.IsPresent -and -not $histUnplug) { continue }
 
-        if ($m.IsPresent) { $activeCount++ } else { $unplugCount++ }
-        if ($hotPlugged)  { $hotPlugCount++ }
         $kindTag = if ($m.HasMouse) { 'mouse' } else { 'keyboard' }
         $sev     = if ($sessionUnplug) { 'high' } elseif ($histUnplug -or $info.IsVirtual -or $hotPlugged) { 'review' } else { 'active' }
         $tag     = if ($sessionUnplug -or $histUnplug) { 'unplugged' } elseif ($info.IsVirtual) { 'virtual' } elseif ($hotPlugged) { 'plugged' } else { $kindTag }
-        $timeStr = if ($m.LastRemoval) { "removed $(Format-Age $m.LastRemoval)" }
-                   elseif ($hotPlugged) { "plugged $(Format-Age $m.LastArrival)" }
-                   elseif ($m.LastArrival) { 'since boot' }
-                   else { '' }
+        $at = if (!$m.IsPresent) { $m.LastRemoval } elseif (Test-ScanTime $m.LastArrival) { $m.LastArrival }
+        $timeStr = if (!$m.IsPresent -or $hotPlugged) { $kindTag } elseif ($at) { '' } else { 'present' }
 
         $subs = [Collections.Generic.List[hashtable]]::new()
         $idLine = if ($info.Brand -ne 'Unknown') { "$($info.Brand) $($script:GlyphDot) $($m.VidPid)" } else { $m.VidPid }
@@ -1978,16 +2658,14 @@ function Invoke-DeviceAudit {
 
         if ($sessionUnplug) {
             $subs.Add(@{ Text = "$kindTag was unplugged since boot"; Token = 'AlertNote' })
-            Add-High -Tag 'device' -Title "$label ($($info.Brand))" -Detail "$kindTag unplugged since boot ($(Format-Age $m.LastRemoval))" -Time ($m.LastRemoval.ToString('HH:mm')) -Key "DEV|$($m.VidPid)" -Priority 2
-        } elseif ($histUnplug) {
-            Add-Med "Earlier unplugged $kindTag ($(Format-Age $m.LastRemoval)): $label ($($info.Brand))"
+
         } elseif ($hotPlugged) {
-            $subs.Add(@{ Text = "$kindTag hot-plugged after boot (possible device swap)"; Token = 'Sky' })
-            Add-Med "Hot-plugged $kindTag after boot ($(Format-Age $m.LastArrival)): $label ($($info.Brand))"
+            $subs.Add(@{ Text = "$kindTag hot-plugged after boot"; Token = 'Sky' })
+
         }
         if ($info.IsVirtual -and $m.IsPresent) {
             $subs.Add(@{ Text = 'active virtual input driver (used by LUA/software macros)'; Token = 'Sky' })
-            Add-Med "Active virtual input device: $($info.Brand)"
+
         }
 
         $devRows.Add([PSCustomObject]@{
@@ -1995,6 +2673,7 @@ function Invoke-DeviceAudit {
             Tag      = $tag
             Title    = $label
             Right    = $timeStr
+            At       = $at
             SubLines = $subs.ToArray()
         })
     }
@@ -2011,7 +2690,7 @@ function Invoke-DeviceAudit {
             $note = if ($flt -in @('mouse', 'keyboard')) { "Interception $($cf.Class) kernel driver (hardware-level macros)" }
                     elseif ($isSusp)                     { "macro / input interception $($cf.Class) filter" }
                     else                                 { "non-default $($cf.Class) filter driver" }
-            if ($isSusp) { Add-High -Tag 'driver' -Title "$flt ($($cf.Class) filter)" -Detail $note -Key "FLT|$flt" -Priority 3 }
+
             $filterRows.Add([PSCustomObject]@{
                 Severity = $(if ($isSusp) { 'high' } else { 'review' })
                 Tag      = 'filter'
@@ -2022,24 +2701,19 @@ function Invoke-DeviceAudit {
         }
     }
 
-    $metaParts = @()
-    if ($activeCount -gt 0)      { $metaParts += "$activeCount active" }
-    if ($hotPlugCount -gt 0)     { $metaParts += "$hotPlugCount hot-plugged" }
-    if ($unplugCount -gt 0)      { $metaParts += "$unplugCount unplugged" }
-    if ($filterRows.Count -gt 0) { $metaParts += "$($filterRows.Count) filter$(if ($filterRows.Count -ne 1) {'s'})" }
-    Write-Section '01' 'Devices' ($metaParts -join " $($script:GlyphDot) ")
+    Write-Section '02' 'Devices'
 
     if ($devRows.Count -eq 0 -and $filterRows.Count -eq 0) {
         Write-Clean 'no active input devices detected'
         return
     }
-    foreach ($r in $devRows)    { Write-Row -Severity $r.Severity -Tag $r.Tag -Title $r.Title -Right $r.Right -SubLines $r.SubLines }
+    foreach ($r in $devRows)    { Write-Row -Severity $r.Severity -Tag $r.Tag -Title $r.Title -Right $r.Right -SubLines $r.SubLines -At $r.At }
     foreach ($r in $filterRows) { Write-Row -Severity $r.Severity -Tag $r.Tag -Title $r.Title -Right $r.Right -SubLines $r.SubLines }
 }
 
 function Invoke-SoftwareAudit {
     $swPatterns = @(
-        'logitech g hub', 'lghub', 'logitech gaming software', 'logi options',
+        'onikuma', 'motospeed', 'marvo', 'blackweb', 'krom kolt', 'alienware command center', 'rog armoury', 'logitech g hub', 'lghub', 'logitech gaming software', 'logi options',
         'razer synapse', 'steelseries gg', 'steelseries engine', 'corsair icue',
         'roccat swarm', 'glorious core', 'attack shark', 'armoury crate',
         'hyperx ngenuity', 'bloody', 'a4tech', 'keydominator', 'redragon',
@@ -2097,7 +2771,8 @@ function Invoke-SoftwareAudit {
         }
         foreach ($pf in $prefFiles) {
             $raw = Read-TextShared -Path $pf -MaxBytes 16777216
-            if (-not $raw -or $raw.IndexOf('webhid_chooser_data', [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+            if (!$raw) { $script:Stats.Limits += 'WebHID'; continue }
+            if ($raw.IndexOf('webhid_chooser_data', [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
             try {
                 $webhid = ($raw | ConvertFrom-Json -ErrorAction Stop).profile.content_settings.exceptions.webhid_chooser_data
                 if (-not $webhid) { continue }
@@ -2109,9 +2784,9 @@ function Invoke-SoftwareAudit {
                         $devs = @($val.setting.chosen_object_info | ForEach-Object { if ($_.name) { $_.name } else { 'HID' } })
                     }
                     $webhidHits.Add([PSCustomObject]@{ Browser = $br.Name; Origin = $origin; Devices = $devs })
-                    Add-Med "WebHID device access ($($br.Name)): $origin"
+
                 }
-            } catch {}
+            } catch { $script:Stats.Limits += 'WebHID' }
         }
     }
 
@@ -2124,47 +2799,51 @@ function Invoke-SoftwareAudit {
             $val = "$($p.Name) $($p.Value)"
             if ((Test-IsPureMacroName $val) -or $val -match '(?i)\.(ahk|au3)\b') {
                 $startupHits.Add([PSCustomObject]@{ Name = $p.Name; Value = [string]$p.Value })
-                Add-Med "Macro tool in startup: $($p.Name)"
+
             }
         }
     }
 
-    $metaParts = @()
-    if ($installed.Count -gt 0)   { $metaParts += "$($installed.Count) app$(if ($installed.Count -ne 1) {'s'})" }
-    if ($webhidHits.Count -gt 0)  { $metaParts += "$($webhidHits.Count) webhid" }
-    if ($startupHits.Count -gt 0) { $metaParts += "$($startupHits.Count) startup" }
-    Write-Section '02' 'Installed Software' $(if ($metaParts.Count) { $metaParts -join " $($script:GlyphDot) " } else { 'clean' })
+    Write-Section '03' 'Installed software'
 
     if ($installed.Count -eq 0 -and $webhidHits.Count -eq 0 -and $startupHits.Count -eq 0) {
-        Write-Clean 'no macro software, WebHID, or startup entries'
+        if ($script:Stats.Limits -contains 'WebHID') { Write-Row passive 'coverage' 'No matches in readable software sources' }
+        else { Write-Clean 'no macro software, WebHID, or startup entries' }
         return
     }
 
-    foreach ($s in ($installed | Sort-Object @{Expression={$_.IsPureMacro};Descending=$true}, Name)) {
+    foreach ($s in ($installed | Sort-Object Name)) {
         $dispName = $s.Name
         if ($s.Version -and $dispName.EndsWith(" $($s.Version)")) {
             $dispName = $dispName.Substring(0, $dispName.Length - $s.Version.Length - 1).TrimEnd()
         }
         $meta = @()
         if ($s.Version) { $meta += "v$($s.Version)" }
-        if ($s.InstallDate -and $s.InstallDate -match '^(\d{4})(\d{2})(\d{2})$') {
-            $meta += "$($Matches[3]).$($Matches[2]).$($Matches[1])"
+        $at=$null
+        if ($s.InstallDate -match '^\d{8}$') {
+            $day=[datetime]::MinValue
+            if ([datetime]::TryParseExact($s.InstallDate,'yyyyMMdd',[cultureinfo]::InvariantCulture,[Globalization.DateTimeStyles]::AssumeLocal,[ref]$day) -and (Test-ScanTime $day)) {
+                $at=$day
+                $meta += 'install date'
+            }
         }
         Write-Row -Severity $(if ($s.IsPureMacro) { 'review' } else { 'passive' }) `
                   -Tag      $(if ($s.IsPureMacro) { 'macro' } else { 'suite' }) `
                   -Title    $dispName `
-                  -Right    ($meta -join " $($script:GlyphDot) ")
+                  -At $at -DayOnly -Right ($meta -join " $($script:GlyphDot) ")
     }
 
     foreach ($w in $webhidHits) {
         $subs = [Collections.Generic.List[hashtable]]::new()
         if ($w.Devices.Count -gt 0) { $subs.Add(@{ Text = "devices: $($w.Devices -join ', ')"; Token = 'CoolMist' }) }
-        $subs.Add(@{ Text = 'web-based device configurator (no local app needed)'; Token = 'Steel' })
+        $subs.Add(@{ Text = 'Saved device permission'; Token = 'Steel' })
+        if (!$ShowPrivate) { $w.Origin='origin hidden' }
         Write-Row -Severity 'review' -Tag 'webhid' -Title "$($w.Browser) -> $($w.Origin)" -SubLines $subs.ToArray()
     }
 
     foreach ($st in $startupHits) {
-        Write-Row -Severity 'review' -Tag 'startup' -Title $st.Name -SubLines @(@{ Text = $st.Value; Token = 'CoolMist' })
+        if (!$ShowPrivate) { $st.Value = 'Startup parameters hidden' }
+        Write-Row -Severity 'review' -Tag 'startup'  -Title $st.Name -SubLines @(@{ Text = $st.Value; Token = 'CoolMist' })
     }
 }
 
@@ -2186,11 +2865,19 @@ function Resolve-SuiteLabel([string]$BaseName) {
 }
 
 function Invoke-ProcessAudit {
-    $procNameRegex  = '(?i)^(lghub(_agent|_system_tray|_updater)?|lcore|razer\s*synapse.*|rz.*|steelseries(gg|ggclient|engine3?)|icue|corsair.*|bloody[0-9]*|keydominator[0-9]*|autohotkey.*|autoit3.*|xmousebuttoncontrol|tinytask|speedautoclicker|opautoclicker|gsautoclicker|fastclicker|macrogamer|tgmacro|rewasd.*|macrorecorder|macrocreator|pulover.*|ghostmouse|murgee.*|clickermann|glorious.*|armourycrate.*|roccat.*|redragon.*|attackshark.*|atk.*hub|vgn.*hub|vxe.*hub|lamzu.*|wootility.*|ds4windows|antimicro.*|joytokey|ucr|inputmapper|ptfbpro)$'
+    $procNameRegex  = '(?i)^(onikuma.*|motospeed.*|marvo.*|blackweb.*|krom kolt.*|awcc|oemdrv|razerappengine|lghub(_agent|_system_tray|_updater)?|lcore|razer\s*synapse.*|rz.*|steelseries(gg|ggclient|engine3?)|icue|corsair.*|bloody[0-9]*|keydominator[0-9]*|autohotkey.*|autoit3.*|xmousebuttoncontrol|tinytask|speedautoclicker|opautoclicker|gsautoclicker|fastclicker|macrogamer|tgmacro|rewasd.*|macrorecorder|macrocreator|pulover.*|ghostmouse|murgee.*|clickermann|glorious.*|armourycrate.*|roccat.*|redragon.*|attackshark.*|atk.*hub|vgn.*hub|vxe.*hub|lamzu.*|wootility.*|ds4windows|antimicro.*|joytokey|ucr|inputmapper|ptfbpro)$'
     $metaRegex      = '(?i)(autohotkey|autoit|x-mouse|autoclick|macro\s*recorder|macro\s*creator|macrogamer|tinytask|tgmacro|rewasd|bloody|keydominator|clickermann|pulover|jitbit|ghostmouse)'
     $cmdScriptRegex = '(?i)(\.ahk\b|\.au3\b|\.mgn\b|\.amc\b|\.rec\b|\.mcr\b|autoclick|mouse_event|SendInput|keybd_event|pynput|pyautogui)'
 
     $procs       = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
+    $limited = !$procs
+    if ($limited) {
+        $procs = @(foreach ($proc in (Get-Process -ErrorAction SilentlyContinue)) {
+            $started = $null
+            try { $started = $proc.StartTime } catch {}
+            [pscustomobject]@{Name=($proc.ProcessName+'.exe'); ProcessId=$proc.Id; CreationDate=$started; ExecutablePath=$null; CommandLine=$null}
+        })
+    }
     $macroHits   = [Collections.Generic.List[PSCustomObject]]::new()
     $suiteGroups = @{}
 
@@ -2201,12 +2888,25 @@ function Invoke-ProcessAudit {
         $cmdLine  = [string]$p.CommandLine
         $reasons  = [Collections.Generic.List[string]]::new()
         $renamed  = $false
+        $origName = ''
 
         $isKnownProc = $baseName -match $procNameRegex
         $isPureMacro = Test-IsPureMacroName $baseName
-        $hasCmdHit   = $cmdLine -and ($cmdLine -match $cmdScriptRegex) -and ($cmdLine -notlike '*macro_detector*')
+        $hasCmdHit   = $cmdLine -and ($cmdLine -match $cmdScriptRegex)
 
-        if ($hasCmdHit) { $reasons.Add('running script/clicker in command line') }
+        if ($hasCmdHit) {
+            $reasons.Add('command line match')
+            if ($baseName -match '^AutoHotkey' -and $cmdLine -match '(?i)"([A-Z]:\\[^"]+\.ahk)"|(?:^|\s)([A-Z]:\\[^\s"]+\.ahk)\b') {
+                $scriptFile = "$($Matches[1])$($Matches[2])"
+                if ($scriptFile -notmatch '(^[A-Z]:\\[^:]*:|\\\.\.\\)' -and (Test-Path -LiteralPath $scriptFile -PathType Leaf)) {
+                    $f = Get-Item -LiteralPath $scriptFile -ErrorAction SilentlyContinue
+                    if ($f -and !($f.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                        $check = Analyze-ScriptFile $f.FullName 'GENERIC'
+                        $reasons.Add("$scriptFile · $($check.Detail)")
+                    }
+                }
+            }
+        }
 
         if ($exePath -and (Test-Path -LiteralPath $exePath)) {
             try {
@@ -2225,13 +2925,14 @@ function Invoke-ProcessAudit {
         }
 
         if ($renamed -or $isPureMacro -or $hasCmdHit) {
-            if ($reasons.Count -eq 0) { $reasons.Add('macro/autoclicker process active') }
+            if ($reasons.Count -eq 0) { $reasons.Add('automation process') }
             $macroHits.Add([PSCustomObject]@{
                 Name    = $p.Name
                 Pid     = $p.ProcessId
                 Started = $p.CreationDate
                 Path    = $exePath
-                CmdLine = $cmdLine
+                IsScript = ($baseName -match '^AutoHotkey' -or $origName -match '^AutoHotkey')
+                Reference = ($hasCmdHit -and !$isPureMacro -and !$renamed -and $baseName -notmatch '^(AutoHotkey|AutoIt3)')
                 Renamed = $renamed
                 Reasons = ($reasons -join ', ')
             })
@@ -2245,378 +2946,166 @@ function Invoke-ProcessAudit {
         }
     }
 
-    $metaParts = @()
-    if ($macroHits.Count -gt 0)   { $metaParts += "$($macroHits.Count) alert$(if ($macroHits.Count -ne 1) {'s'})" }
-    if ($suiteGroups.Count -gt 0) { $metaParts += "$($suiteGroups.Count) suite$(if ($suiteGroups.Count -ne 1) {'s'})" }
-    Write-Section '03' 'Processes' $(if ($metaParts.Count) { $metaParts -join " $($script:GlyphDot) " } else { 'clean' })
+    Write-Section '04' 'Processes'
+    if ($limited) { Write-Row passive 'limited' 'Process names only · command lines unavailable' }
+    if (!$procs) { return }
 
     if ($macroHits.Count -eq 0 -and $suiteGroups.Count -eq 0) {
-        Write-Clean 'no active macro or mouse suite processes'
+        if ($limited) { Write-Row passive 'unknown' 'No matching process names' }
+        else { Write-Clean 'no active macro or mouse suite processes' }
         return
     }
 
     foreach ($h in $macroHits) {
-        $right = if ($h.Started) { "pid $($h.Pid) $($script:GlyphDot) {0:HH:mm} ({1})" -f $h.Started, (Format-Age $h.Started) } else { "pid $($h.Pid)" }
+        $at=if (Test-ScanTime $h.Started) { $h.Started }
+        $right = "pid $($h.Pid)"
         $subs  = [Collections.Generic.List[hashtable]]::new()
         $subs.Add(@{ Text = $h.Reasons; Token = 'AlertNote' })
-        if ($h.Path) { $subs.Add(@{ Text = $h.Path; Token = 'Steel' }) }
-        if ($h.CmdLine -and $h.CmdLine.Trim('"') -ne $h.Path) { $subs.Add(@{ Text = "cmd: $($h.CmdLine)"; Token = 'CoolMist' }) }
+        if ($h.Path -and ($AllMatches -or $h.Kind -ne 'ghub')) { $subs.Add(@{ Text = $h.Path; Token = 'Steel' }) }
+        # Do not echo command lines during screen sharing.
 
-        Write-Row -Severity 'high' -Tag $(if ($h.Renamed) { 'renamed' } else { 'macro' }) -Title $h.Name -Right $right -SubLines $subs.ToArray()
-        Add-High -Tag $(if ($h.Renamed) { 'renamed' } else { 'process' }) -Title $h.Name -Detail $h.Reasons -Time $(if ($h.Started) { $h.Started.ToString('HH:mm') } else { '' }) -Key "PROC|$($h.Pid)" -Priority 3
+        if ($h.Reference) {
+            Write-Row passive 'reference' $h.Name $right -At $at -SubLines @('Argument only · execution unknown')
+            $script:Stats.References++
+            continue
+        }
+        if ($h.IsScript -and !$h.Renamed) {
+            Write-Row review 'AHK' $h.Name $right -At $at -SubLines $subs.ToArray()
+
+            continue
+        }
+        Write-Row -Severity 'high' -Tag $(if ($h.Renamed) { 'renamed' } else { 'macro' }) -Title $h.Name -Right $right -At $at -SubLines $subs.ToArray()
+
     }
 
     foreach ($suite in ($suiteGroups.Keys | Sort-Object)) {
         $list   = $suiteGroups[$suite]
         $newest = ($list | Where-Object { $_.CreationDate } | Sort-Object CreationDate -Descending | Select-Object -First 1).CreationDate
-        $right  = '{0} proc{1}{2}' -f $list.Count, $(if ($list.Count -eq 1) { '' } else { 's' }), $(if ($newest) { " $($script:GlyphDot) since {0:HH:mm}" -f $newest } else { '' })
-        Write-Row -Severity 'passive' -Tag 'suite' -Title $suite -Right $right
+        $at=if (Test-ScanTime $newest) { $newest }
+        $right  = '{0} proc{1}' -f $list.Count, $(if ($list.Count -eq 1) { '' } else { 's' })
+        if ($at -and $list.Count -gt 1) { $right += ' · latest' }
+        Write-Row -Severity 'passive' -Tag 'suite' -Title $suite -Right $right -At $at
     }
 }
 
-function Decode-Rot13([string]$Text) {
-    $chars = $Text.ToCharArray()
-    for ($i = 0; $i -lt $chars.Length; $i++) {
-        $c = [int]$chars[$i]
-        if ($c -ge 65 -and $c -le 90)      { $chars[$i] = [char](65 + (($c - 65 + 13) % 26)) }
-        elseif ($c -ge 97 -and $c -le 122) { $chars[$i] = [char](97 + (($c - 97 + 13) % 26)) }
-    }
-    return (-join $chars)
-}
-
-function Get-PrefetchBypassResult {
-    param([bool]$IsAdmin, [DateTime]$BootTime, [object]$PfReport)
-
-    $issues = [Collections.Generic.List[PSCustomObject]]::new()
-
-    $pfVal = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters' -Name EnablePrefetcher -ErrorAction SilentlyContinue).EnablePrefetcher
-    if ($null -eq $pfVal -or $pfVal -eq 0) {
-        $issues.Add([PSCustomObject]@{ Title = 'Prefetch disabled'; Detail = "EnablePrefetcher = $(if ($null -eq $pfVal) { 'missing' } else { $pfVal }) (expected 3)"; High = $true })
-    } elseif ($pfVal -notin @(2, 3)) {
-        $issues.Add([PSCustomObject]@{ Title = 'Prefetch modified'; Detail = "EnablePrefetcher = $pfVal (expected 3)"; High = $false })
-    }
-
-    $fiReg  = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\FileInfo' -ErrorAction SilentlyContinue
-    $fiDrv  = Get-CimInstance Win32_SystemDriver -Filter "Name='FileInfo'" -ErrorAction SilentlyContinue
-    $fiPath = Join-Path $env:SystemRoot 'System32\drivers\fileinfo.sys'
-    $fiSig  = if (Test-Path -LiteralPath $fiPath) { Get-AuthenticodeSignature -FilePath $fiPath -ErrorAction SilentlyContinue } else { $null }
-    $fiProblems = [Collections.Generic.List[string]]::new()
-    if (-not $fiDrv -or $fiDrv.State -ne 'Running') { $fiProblems.Add("state=$(if ($fiDrv) { $fiDrv.State } else { 'missing' })") }
-    if ($fiReg -and $fiReg.Start -ne 0)             { $fiProblems.Add("Start=$($fiReg.Start) (expected 0)") }
-    if (-not $fiSig -or $fiSig.Status -ne 'Valid')  { $fiProblems.Add("signature=$(if ($fiSig) { $fiSig.Status } else { 'missing' })") }
-    if ($fiProblems.Count -gt 0) {
-        $issues.Add([PSCustomObject]@{ Title = 'FileInfo driver tampered/off'; Detail = ($fiProblems -join ', '); High = $true })
-    }
-
-    $sysm = Get-CimInstance Win32_Service -Filter "Name='SysMain'" -ErrorAction SilentlyContinue
-    if (-not $sysm -or $sysm.State -ne 'Running') {
-        $issues.Add([PSCustomObject]@{ Title = 'SysMain service stopped'; Detail = "state=$(if ($sysm) { "$($sysm.State) ($($sysm.StartMode))" } else { 'missing' }) - Prefetch not recording"; High = $true })
+function Write-AdminNotice {
+    Write-UiRaw '' -NewLine
+    Write-Margin
+    Write-UiToken ' LIMITED ' 'VerdictRv'
+    $msg = 'Run PowerShell as Administrator for a full scan.'
+    if ($script:UiWidth -ge $msg.Length+12) {
+        Write-UiRaw '   '
+        Write-UiToken $msg 'AlertNote' -NewLine
     } else {
-        if ($sysm.ProcessId -gt 0) {
-            $sp = Get-CimInstance Win32_Process -Filter "ProcessId=$($sysm.ProcessId)" -ErrorAction SilentlyContinue
-            if ($sp -and $sp.CreationDate) {
-                $afterBootMin = ($sp.CreationDate - $BootTime).TotalMinutes
-                if ($afterBootMin -gt 5) {
-                    $issues.Add([PSCustomObject]@{
-                        Title  = 'SysMain restarted after boot'
-                        Detail = ("started at {0:HH:mm:ss} ({1:N0}m after boot) - possible Prefetch reset" -f $sp.CreationDate, $afterBootMin)
-                        High   = $true
-                    })
-                }
-            }
-            $proc = Get-Process -Id $sysm.ProcessId -ErrorAction SilentlyContinue
-            if ($proc) {
-                $susp = @($proc.Threads | Where-Object { $_.ThreadState -eq 'Wait' -and $_.WaitReason -eq 'Suspended' })
-                if ($susp.Count -gt 0) {
-                    $issues.Add([PSCustomObject]@{
-                        Title  = 'SysMain has suspended threads'
-                        Detail = "$($susp.Count) suspended thread(s) in PID $($sysm.ProcessId) - active Prefetch bypass!"
-                        High   = $true
-                    })
-                }
-            }
-        }
-    }
-
-    if ($IsAdmin -and $PfReport) {
-        if ($PfReport.DirReadOnly -or $PfReport.ReadOnlyFiles.Count -gt 0) {
-            $sample = ($PfReport.ReadOnlyFiles | Select-Object -First 3) -join ', '
-            $extra  = if ($PfReport.ReadOnlyFiles.Count -gt 3) { " +$($PfReport.ReadOnlyFiles.Count - 3) more" } else { '' }
-            $det    = if ($PfReport.DirReadOnly -and $PfReport.ReadOnlyFiles.Count -eq 0) { 'Prefetch directory has ReadOnly attribute' }
-                      else { "$($PfReport.ReadOnlyFiles.Count) read-only .pf file(s): $sample$extra" }
-            $issues.Add([PSCustomObject]@{ Title = 'Read-only Prefetch tampering'; Detail = $det; High = $true })
-        }
-        $badTotal = $PfReport.InvalidFiles.Count + $PfReport.SpoofedFiles.Count
-        if ($badTotal -gt 0) {
-            $allBad = @($PfReport.InvalidFiles) + @($PfReport.SpoofedFiles)
-            $sample = (($allBad | Select-Object -First 3) -join ', ') -replace [string][char]0x2014, '-'
-            $extra  = if ($allBad.Count -gt 3) { " +$($allBad.Count - 3) more" } else { '' }
-            $issues.Add([PSCustomObject]@{ Title = 'Fake / echoed / spoofed .pf'; Detail = "$badTotal file(s): $sample$extra"; High = $true })
-        }
-    }
-
-    $passed = 7 - $issues.Count - $(if ($IsAdmin) { 0 } else { 2 })
-    return [PSCustomObject]@{
-        Passed  = $passed
-        Issues  = $issues
-        HasHigh = (($issues | Where-Object { $_.High }).Count -gt 0)
+        Write-UiRaw '' -NewLine
+        Write-UiPair $msg '' 0 'AlertNote'
     }
 }
 
 function Invoke-ExecutionsAudit {
     param([bool]$IsAdmin, [DateTime]$SinceTime, [DateTime]$BootTime, [hashtable]$VolumeMap)
 
-    $timeline      = [Collections.Generic.List[PSCustomObject]]::new()
-    $pfSeenExe     = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $pfSeenScripts = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $pfReport      = $null
-
-    if ($IsAdmin) {
-        $prefetchDir = Join-Path $env:SystemRoot 'Prefetch'
-        if (Test-Path -LiteralPath $prefetchDir) {
-            $pfReport = [MacroDetector.NativeEngineV5]::ScanPrefetchDirectory(
-                $prefetchDir, $AllExecutionKeywords, $MacroScriptExtensions
-            )
-            $pfByExe = @{}
-            foreach ($e in $pfReport.Entries) {
-                if ($e.ExecutableName -match $IgnoredShellsRegex) { continue }
-                if ($e.ExecutableName -match $HelperNoiseRegex -and $e.ScriptReferences.Count -eq 0) { continue }
-                $lastRun = if ($e.RunTimes.Count -gt 0) { $e.RunTimes[0] } else { $e.FileLastWrite }
-                if ($lastRun -lt $SinceTime) { continue }
-                $isPure  = (Test-IsPureMacroName $e.ExecutableName) -or ($e.ScriptReferences.Count -gt 0)
-                $key     = $e.ExecutableName.ToUpperInvariant()
-
-                if (-not $pfByExe.ContainsKey($key)) {
-                    $refList = [Collections.Generic.List[string]]::new()
-                    foreach ($r in $e.ScriptReferences) { $refList.Add($r) }
-                    $pfByExe[$key] = [PSCustomObject]@{
-                        Source      = 'pf'
-                        Time        = $lastRun
-                        Title       = $e.ExecutableName
-                        RunCount    = $e.RunCount
-                        MatchedName = $e.MatchedByName
-                        Refs        = $refList
-                        Path        = ''
-                        Exists      = $true
-                        IsPureMacro = $isPure
-                    }
-                } else {
-                    $cur = $pfByExe[$key]
-                    if ($lastRun -gt $cur.Time) { $cur.Time = $lastRun }
-                    $cur.RunCount += $e.RunCount
-                    if ($e.MatchedByName) { $cur.MatchedName = $true }
-                    if ($isPure)          { $cur.IsPureMacro = $true }
-                    foreach ($r in $e.ScriptReferences) {
-                        if (-not ($cur.Refs | Where-Object { $_.Equals($r, [StringComparison]::OrdinalIgnoreCase) })) {
-                            $cur.Refs.Add($r)
-                        }
-                    }
-                }
-            }
-            foreach ($entry in $pfByExe.Values) {
-                [void]$pfSeenExe.Add($entry.Title)
-                foreach ($r in $entry.Refs) {
-                    $dos = Convert-DevicePathToDrive -DevicePath $r -VolumeMap $VolumeMap
-                    [void]$pfSeenScripts.Add($dos)
-                }
-                $timeline.Add($entry)
-            }
-        }
+    Write-Section '01' 'Prefetch' 'execution history'
+    if (!$IsAdmin) {
+        Write-Row passive 'skipped' 'Run as Administrator to read Prefetch'
+        return
     }
-
-    $bypass = Get-PrefetchBypassResult -IsAdmin $IsAdmin -BootTime $BootTime -PfReport $pfReport
-
-    $uaRoots = @(
-        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist\{CEBFF5CD-ACE2-4F4F-9178-9926F41749EA}\Count',
-        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist\{F4E57C4B-2036-45F0-A9AB-443BCFE33D9F}\Count'
+    $report = [MacroDetector.V10.NativeEngine]::ScanPrefetchDirectory(
+        (Join-Path $env:SystemRoot 'Prefetch'), $AllExecutionKeywords, $MacroScriptExtensions
     )
-    $seenUa = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($uaKey in $uaRoots) {
-        $props = Get-ItemProperty -LiteralPath $uaKey -ErrorAction SilentlyContinue
-        if (-not $props) { continue }
-        foreach ($prop in $props.PSObject.Properties) {
-            if ($prop.Name -in @('PSPath', 'PSParentPath', 'PSChildName', 'PSDrive', 'PSProvider')) { continue }
-            if (-not ($prop.Value -is [byte[]]) -or $prop.Value.Length -lt 68) { continue }
-
-            $decoded  = Resolve-KnownFolderPath (Decode-Rot13 $prop.Name)
-            $leaf     = [IO.Path]::GetFileName($decoded)
-            if (-not $leaf -or $leaf -match $IgnoredShellsRegex -or $leaf -match $HelperNoiseRegex -or $leaf -like 'macro_detector*') { continue }
-
-            $ext = [IO.Path]::GetExtension($leaf).ToUpperInvariant()
-            $isScript = $MacroScriptExtensions -contains $ext
-            $isPure   = $isScript -or (Test-IsPureMacroName $decoded)
-            if (-not $isPure) { continue }
-            if ($pfSeenExe.Contains($leaf)) { continue }
-            if (-not $seenUa.Add($decoded)) { continue }
-
-            $runCount = [BitConverter]::ToInt32($prop.Value, 4)
-            $ft       = [BitConverter]::ToInt64($prop.Value, 60)
-            if ($ft -le 116444736000000000L -or $ft -ge 2650467744000000000L) { continue }
-            $execTime = try { [DateTime]::FromFileTimeUtc($ft).ToLocalTime() } catch { continue }
-            if ($execTime -lt $SinceTime) { continue }
-
-            $exists = if ($decoded -match '^[A-Za-z]:\\') { Test-Path -LiteralPath $decoded } else { $true }
-            $timeline.Add([PSCustomObject]@{
-                Source      = 'ua'
-                Time        = $execTime
-                Title       = $leaf
-                RunCount    = $runCount
-                MatchedName = $true
-                Refs        = @()
-                Path        = $decoded
-                Exists      = $exists
-                IsPureMacro = $true
-            })
-        }
-    }
-
-    $recentDir = Join-Path $env:APPDATA 'Microsoft\Windows\Recent'
-    if (Test-Path -LiteralPath $recentDir) {
-        $wsh = $null
-        try { $wsh = New-Object -ComObject WScript.Shell } catch {}
-        $seenLnk = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        foreach ($lnk in @(Get-ChildItem -LiteralPath $recentDir -Filter '*.lnk' -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $SinceTime } | Sort-Object LastWriteTime -Descending)) {
-            $base = [IO.Path]::GetFileNameWithoutExtension($lnk.Name)
-            if ($base -like 'macro_detector*') { continue }
-            $ext = [IO.Path]::GetExtension($base).ToUpperInvariant()
-            $isScript = $MacroScriptExtensions -contains $ext
-            $isPure   = $isScript -or (($ext -in @('.EXE', '.ZIP', '.RAR', '.7Z')) -and (Test-IsPureMacroName $base))
-            if (-not $isPure) { continue }
-
-            $target = ''
-            if ($wsh) {
-                try { $target = [string]$wsh.CreateShortcut($lnk.FullName).TargetPath } catch {}
-            }
-            $dispPath = if ($target) { $target } else { $base }
-            if ($pfSeenScripts.Contains($dispPath) -or $pfSeenExe.Contains($base) -or -not $seenLnk.Add($dispPath)) { continue }
-            $exists   = if ($target) { Test-Path -LiteralPath $target } else { $true }
-
-            $timeline.Add([PSCustomObject]@{
-                Source      = 'lnk'
-                Time        = $lnk.LastWriteTime
-                Title       = $base
-                RunCount    = 0
-                MatchedName = $true
-                Refs        = @()
-                Path        = $dispPath
-                Exists      = $exists
-                IsPureMacro = $true
-            })
-        }
-        if ($wsh) { try { [Runtime.InteropServices.Marshal]::ReleaseComObject($wsh) | Out-Null } catch {} }
-    }
-
-    $metaParts = @("$($bypass.Passed)/7 integrity")
-    if ($timeline.Count -gt 0) { $metaParts += "$($timeline.Count) launch$(if ($timeline.Count -ne 1) {'es'})" }
-    Write-Section '04' 'Executions' ($metaParts -join " $($script:GlyphDot) ")
-
-    if ($bypass.Passed -eq 7) {
-        Write-Row -Severity 'clean' -Tag 'integrity' -Title '7/7 checks passed'
-    } else {
-        $reasonParts = @()
-        if ($bypass.Issues.Count -gt 0) { $reasonParts += "$($bypass.Issues.Count) failed" }
-        if (-not $IsAdmin)              { $reasonParts += '2 skipped (admin)' }
-        $intSubs = @()
-        if (-not $IsAdmin) {
-            $intSubs = @(@{ Text = 'need Administrator for read-only & fake .pf checks'; Token = 'Steel' })
-        }
-        Write-Row -Severity $(if ($bypass.HasHigh) { 'high' } else { 'review' }) `
-                  -Tag      'integrity' `
-                  -Title    "$($bypass.Passed)/7 checks passed" `
-                  -Right    ($reasonParts -join ', ') `
-                  -RightToken $(if ($bypass.HasHigh) { 'AlertNote' } else { 'Sky' }) `
-                  -SubLines $intSubs
-
-        foreach ($iss in $bypass.Issues) {
-            Write-Row -Severity $(if ($iss.High) { 'high' } else { 'review' }) `
-                      -Tag      'bypass' `
-                      -Title    $iss.Title `
-                      -SubLines @(@{ Text = $iss.Detail; Token = $(if ($iss.High) { 'AlertNote' } else { 'CoolMist' }) })
-            if ($iss.High) {
-                Add-High -Tag 'bypass' -Title $iss.Title -Detail $iss.Detail -Key "PFBYPASS|$($iss.Title)" -Priority 3
-            } else {
-                Add-Med "Prefetch check: $($iss.Title) - $($iss.Detail)"
-            }
-        }
-    }
-
-    if (-not $IsAdmin) {
-        Write-Row -Severity 'passive' -Tag 'prefetch' -Title 'run as Administrator to read Prefetch' -SpaceBefore
-    }
-
-    if ($timeline.Count -eq 0) {
-        Write-Clean $(if ($IsAdmin) { 'no macro executions found' } else { 'no UserAssist / Recent hits' })
+    $script:Stats.PrefetchUnavailable = !$report -or $report.Error -or !$report.TotalScanned
+    if ($script:Stats.PrefetchUnavailable) {
+        $reason = if ($report.Error) { $report.Error } else { 'No Prefetch files available' }
+        Write-Row passive 'skipped' $reason
         return
     }
 
+    $timeline      = [Collections.Generic.List[PSCustomObject]]::new()
+
+    $asOf = if ($script:WindowEnd) { $script:WindowEnd } else { [datetime]::Now }
+    $incomplete = $report.Incomplete
+    foreach ($e in $report.Entries) {
+
+        if (($e.ExecutableName -match $IgnoredShellsRegex -or $e.ExecutableName -match $HelperNoiseRegex) -and !$e.ScriptReferences.Count) { continue }
+        $times = @($e.RunTimes | Where-Object { $_ -ge $SinceTime -and $_ -le $asOf } | Sort-Object -Descending -Unique)
+
+        $hasTime = $e.RunTimes.Count -gt 0
+        if (!$hasTime -and $e.FileLastWrite -ge $SinceTime -and $e.FileLastWrite -le $asOf) { $times = @($e.FileLastWrite) }
+        if ($e.RunTimes -gt $asOf) { $incomplete = $true }
+
+        foreach ($at in $times) {
+            $timeline.Add([pscustomobject]@{
+                TimeFromHeader=$hasTime; File=$e.FileName
+                Time=$at; Title=$e.ExecutableName; RunCount=$e.RunCount
+                MatchedName=$e.MatchedByName; Refs=$e.ScriptReferences
+                IsPureMacro=((Test-IsPureMacroName $e.ExecutableName) -or $e.ScriptReferences.Count)
+            })
+        }
+    }
+
+    $script:Stats.History = @($timeline | Where-Object { $_.TimeFromHeader -and $_.MatchedName }).Count
+
+    $references = @($timeline | Where-Object { !$_.TimeFromHeader -or !$_.MatchedName } | Select-Object -ExpandProperty File -Unique)
+    $script:Stats.References += $references.Count
+    if ($incomplete) { Write-Row passive 'partial' 'Some records could not be used' }
+    if (!$timeline.Count) {
+        if (!$incomplete) { Write-Clean 'no matching Prefetch records' }
+        return
+    }
+
+    $shownRef=@{}
     $firstExec = $true
-    foreach ($item in ($timeline | Sort-Object Time -Descending | Select-Object -First 30)) {
+    if (!$AllMatches -and $timeline.Count -gt 30) { Write-Row passive 'limit' 'Showing 30 events · use -AllMatches for all' }
+    foreach ($item in ($timeline | Sort-Object Time -Descending | Select-Object -First $(if ($AllMatches) {[int]::MaxValue} else {30}))) {
         $inSess = $item.Time -ge $BootTime
-        $tsStr  = if ($item.Time -gt [DateTime]::MinValue) { '{0:dd.MM HH:mm} ({1})' -f $item.Time, (Format-Age $item.Time) } else { '-' }
 
-        if ($item.Source -eq 'pf') {
-            $unusual = (-not $item.MatchedName) -and ($item.Refs.Count -gt 0)
-            $isHigh  = $unusual -or ($item.IsPureMacro -and $inSess)
-            $isMed   = (-not $isHigh) -and $item.IsPureMacro
-            $sev     = if ($isHigh) { 'high' } elseif ($isMed) { 'review' } else { 'passive' }
-            $title   = "$($item.Title) (x$($item.RunCount))"
+        $unusual = (-not $item.MatchedName) -and ($item.Refs.Count -gt 0)
+        $sev = if ($item.IsPureMacro) { 'review' } else { 'passive' }
 
-            $subs = [Collections.Generic.List[hashtable]]::new()
-            if ($unusual) { $subs.Add(@{ Text = 'non-standard exe ran a macro script'; Token = 'AlertNote' }) }
+        $title = "$($item.Title) (total x$($item.RunCount))"
 
-            foreach ($rawRef in $item.Refs) {
-                $dosRef = Convert-DevicePathToDrive -DevicePath $rawRef -VolumeMap $VolumeMap
-                $exists = Test-Path -LiteralPath $dosRef
-                $hint   = Get-FileHint -FileName ([IO.Path]::GetFileName($dosRef)) -Category 'MacroScript' -IsDeleted:(-not $exists)
-                $subs.Add(@{ Text = "$dosRef ($hint)"; Token = $(if (-not $exists) { 'AlertNote' } else { 'Sky' }) })
-
-                if (-not $exists) { Add-High -Tag 'deleted' -Title "$([IO.Path]::GetFileName($dosRef)) (via $($item.Title))" -Detail "deleted script recovered from Prefetch $($script:GlyphDot) $dosRef" -Time ($item.Time.ToString('HH:mm')) -Key $dosRef -Priority 3 }
-                elseif ($inSess)  { Add-High -Tag 'script' -Title "$([IO.Path]::GetFileName($dosRef)) (via $($item.Title))" -Detail "executed this session (Prefetch) $($script:GlyphDot) $dosRef" -Time ($item.Time.ToString('HH:mm')) -Key $dosRef -Priority 2 }
-                else              { Add-Med  "Earlier macro script in Prefetch ($($item.Title)): $dosRef" }
-            }
-
-            Write-Row -Severity $sev -Tag 'pf' -Title $title -Right $tsStr -SubLines $subs.ToArray() -SpaceBefore:$firstExec
-            $firstExec = $false
-
-            if ($item.IsPureMacro -and $inSess) { Add-High -Tag 'pf' -Title "$($item.Title) (x$($item.RunCount))" -Detail 'macro/clicker executed since boot (Prefetch)' -Time ($item.Time.ToString('HH:mm')) -Key "PF|$($item.Title)" -Priority 2 }
-            elseif ($item.IsPureMacro)          { Add-Med  "Earlier macro tool in Prefetch: $($item.Title) ($tsStr)" }
-            elseif ($inSess)                    { Add-Med  "Device suite opened since boot (Prefetch): $($item.Title) ($($item.Time.ToString('HH:mm')))" }
+        $subs = [Collections.Generic.List[hashtable]]::new()
+        if (!$item.TimeFromHeader) { $subs.Add(@{Text='File modification time only · no run timestamp';Token='Sky'}) }
+        if ($unusual) {
+            $sev='passive'
+            $title="$($item.Title) · file references only"
         }
-        elseif ($item.Source -eq 'ua') {
-            $isHigh = (-not $item.Exists) -or $inSess
-            $subs   = @(
-                @{ Text = $(if (-not $item.Exists) { 'deleted from disk (left in UserAssist)' } else { 'launched via Explorer' }); Token = $(if (-not $item.Exists) { 'AlertNote' } else { 'CoolMist' }) }
-                @{ Text = $item.Path; Token = 'Steel' }
-            )
-            Write-Row -Severity $(if ($isHigh) { 'high' } else { 'review' }) -Tag 'userassist' -Title "$($item.Title) (x$($item.RunCount))" -Right $tsStr -SubLines $subs -SpaceBefore:$firstExec
-            $firstExec = $false
-
-            if (-not $item.Exists) { Add-High -Tag 'deleted' -Title $item.Title -Detail "deleted macro binary launched via Explorer $($script:GlyphDot) $($item.Path)" -Time ($item.Time.ToString('HH:mm')) -Key $item.Path -Priority 3 }
-            elseif ($inSess)       { Add-High -Tag 'launch' -Title "$($item.Title) (x$($item.RunCount))" -Detail "launched via Explorer since boot $($script:GlyphDot) $($item.Path)" -Time ($item.Time.ToString('HH:mm')) -Key $item.Path -Priority 2 }
-            else                   { Add-Med  "Earlier Explorer launch (UserAssist): $($item.Title) ($tsStr)" }
+        $showRefs=$item.Refs.Count -and !$shownRef[$item.File]
+        if ($showRefs) {
+            $shownRef[$item.File]=$true
+            $subs.Add(@{Text='References apply to the PF file · script execution unknown';Token='Sky'})
         }
-        else {
-            $isHigh = (-not $item.Exists) -or $inSess
-            $subs   = @(
-                @{ Text = $(if (-not $item.Exists) { 'deleted from disk (shortcut left in Recent)' } else { 'opened in Explorer' }); Token = $(if (-not $item.Exists) { 'AlertNote' } else { 'CoolMist' }) }
-                @{ Text = $item.Path; Token = 'Steel' }
-            )
-            Write-Row -Severity $(if ($isHigh) { 'high' } else { 'review' }) -Tag 'recent' -Title $item.Title -Right $tsStr -SubLines $subs -SpaceBefore:$firstExec
-            $firstExec = $false
+        if ($AllMatches) { $subs.Add(@{Text=$item.File;Token='Steel'}) }
 
-            if (-not $item.Exists) { Add-High -Tag 'deleted' -Title $item.Title -Detail "deleted file left in Recent shortcuts $($script:GlyphDot) $($item.Path)" -Time ($item.Time.ToString('HH:mm')) -Key $item.Path -Priority 3 }
-            elseif ($inSess)       { Add-High -Tag 'recent' -Title $item.Title -Detail "opened in Explorer since boot $($script:GlyphDot) $($item.Path)" -Time ($item.Time.ToString('HH:mm')) -Key $item.Path -Priority 2 }
-            else                   { Add-Med  "Earlier Recent shortcut: $($item.Path) ($tsStr)" }
+        foreach ($rawRef in $item.Refs) {
+            if (!$showRefs) { break }
+            $dosRef = Convert-DevicePathToDrive -DevicePath $rawRef -VolumeMap $VolumeMap
+            $exists = $dosRef -match '^[A-Za-z]:\\' -and (Test-Path -LiteralPath $dosRef -PathType Leaf -ErrorAction SilentlyContinue)
+            $hint = if ($exists) { 'file reference' } else { 'path unavailable' }
+            $subs.Add(@{Text="$dosRef ($hint)"; Token='CoolMist'})
+
         }
+
+        Write-Row -Severity $sev -Tag 'pf' -Title $title -At $item.Time -SubLines $subs.ToArray() -SpaceBefore:$firstExec -Highlight:($item.TimeFromHeader -and !$unusual -and $item.IsPureMacro -and $inSess)
+        $firstExec = $false
+
     }
 }
 
 function Invoke-UsnJournalAudit {
     param([bool]$IsAdmin, [DateTime]$SinceTime, [DateTime]$BootTime, [array]$ConfigProfiles)
 
-    if (-not $IsAdmin) {
-        Write-Section '05' 'USN Journal' 'admin required'
-        Write-Row -Severity 'passive' -Tag 'skipped' -Title 'run as Administrator to read the NTFS USN Journal'
+    Write-Section '05' 'USN Journal'
+    $ntfsDrives = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady -and $_.DriveType -eq 'Fixed' -and $_.DriveFormat -eq 'NTFS' } | Sort-Object Name)
+    if (!$ntfsDrives.Count) {
+        Write-Row passive 'skipped' 'No fixed NTFS volume'
+        return
+    }
+    $allEvents = [Collections.Generic.List[object]]::new()
+
+    if (!$IsAdmin) {
+
+        Write-Row passive 'skipped' 'Run as Administrator to read USN file changes'
         return
     }
 
@@ -2625,175 +3114,344 @@ function Invoke-UsnJournalAudit {
         foreach ($p in $prof.Paths) { if (Test-Path -LiteralPath $p) { $watchedDirs.Add($p) } }
     }
 
-    $ntfsDrives    = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady -and $_.DriveType -eq 'Fixed' -and $_.DriveFormat -eq 'NTFS' } | Sort-Object Name)
-    $allEvents     = [Collections.Generic.List[object]]::new()
-    $scanNotes     = [Collections.Generic.List[string]]::new()
-    $specialRows   = [Collections.Generic.List[PSCustomObject]]::new()
-
     foreach ($drv in $ntfsDrives) {
         $letter = $drv.Name.Substring(0, 1)
 
-        $suiteConfigCutoff = if ($SinceTime -gt $BootTime) { $SinceTime } else { $BootTime }
-        $rep = [MacroDetector.NativeEngineV5]::ScanUsnJournal(
-            $letter, $SinceTime, $suiteConfigCutoff, $watchedDirs.ToArray(),
+        $rep = [MacroDetector.V10.NativeEngine]::ScanUsnJournal(
+            $letter, $SinceTime, $watchedDirs.ToArray(),
             $MacroScriptExtensions, $PureMacroKeywords, $AllExecutionKeywords, $NoiseFolders
         )
         if (-not $rep.Success) {
-            $specialRows.Add([PSCustomObject]@{
-                Severity = 'review'
-                Tag      = $rep.Drive
-                Title    = $rep.Error
-                Right    = ''
-                SubLines = @()
-            })
+            $script:Stats.Limits += "USN / $($rep.Drive)"
+            Write-Row passive $rep.Drive $rep.Error
+
             continue
         }
 
-        $kRecs = if ($rep.TotalRecordsScanned -ge 1000) { '{0:N0}k' -f ($rep.TotalRecordsScanned / 1000) } else { [string]$rep.TotalRecordsScanned }
-        $scanNotes.Add("$($rep.Drive) $kRecs recs")
-
-        if ($rep.OldestRecordTime -and $rep.OldestRecordTime -gt $BootTime.AddMinutes(5) -and $rep.TotalRecordsScanned -lt 60000) {
-            $det = ("starts at {0:HH:mm:ss} ({1:N0} recs) - possible fsutil wipe" -f $rep.OldestRecordTime, $rep.TotalRecordsScanned)
-            $specialRows.Add([PSCustomObject]@{
-                Severity = 'high'
-                Tag      = 'wiped'
-                Title    = "USN journal wiped on $($rep.Drive)"
-                Right    = ('{0:dd.MM HH:mm} ({1})' -f $rep.OldestRecordTime, (Format-Age $rep.OldestRecordTime))
-                SubLines = @(@{ Text = $det; Token = 'AlertNote' })
-            })
-            Add-High -Tag 'wiped' -Title "USN Journal ($($rep.Drive))" -Detail $det -Time ($rep.OldestRecordTime.ToString('HH:mm')) -Key "USNWIPE|$($rep.Drive)" -Priority 3
-        }
-
-        if ($rep.BulkPrefetchDeleteCount -ge 20) {
-            $pfDir       = Join-Path $env:SystemRoot 'Prefetch'
-            $pfFiles     = @(Get-ChildItem -LiteralPath $pfDir -Filter '*.pf' -File -ErrorAction SilentlyContinue)
-            $remainCount = $pfFiles.Count
-            $olderCount  = @($pfFiles | Where-Object { $_.CreationTime -lt $rep.BulkPrefetchDeleteTime.AddMinutes(-10) }).Count
-            $oldestPf    = if ($pfFiles.Count -gt 0) { ($pfFiles | Sort-Object CreationTime | Select-Object -First 1).CreationTime } else { $null }
-            $oldestStr   = if ($oldestPf) { ', oldest {0:dd.MM}' -f $oldestPf } else { '' }
-            $tsRight     = '{0:dd.MM HH:mm:ss} ({1})' -f $rep.BulkPrefetchDeleteTime, (Format-Age $rep.BulkPrefetchDeleteTime)
-
-            if ($remainCount -ge 500 -and $olderCount -ge 400) {
-
-                $det = "$($rep.BulkPrefetchDeleteCount) .pf trimmed in <5s ($remainCount remain$oldestStr) - likely Windows 1024-file auto-prune"
-                $specialRows.Add([PSCustomObject]@{
-                    Severity = 'passive'
-                    Tag      = 'pf-prune'
-                    Title    = 'Prefetch auto-prune'
-                    Right    = $tsRight
-                    SubLines = @(@{ Text = $det; Token = 'Steel' })
-                })
-            } elseif ($olderCount -lt 15 -or $remainCount -lt 250) {
-
-                $det = "$($rep.BulkPrefetchDeleteCount) .pf deleted in <5s (only $remainCount remain, $olderCount older) - manual/cleaner clear"
-                $specialRows.Add([PSCustomObject]@{
-                    Severity = 'high'
-                    Tag      = 'pf-wipe'
-                    Title    = 'Prefetch cleared'
-                    Right    = $tsRight
-                    SubLines = @(@{ Text = $det; Token = 'AlertNote' })
-                })
-                Add-High -Tag 'pf-wipe' -Title 'Prefetch cleared' -Detail $det -Time ($rep.BulkPrefetchDeleteTime.ToString('HH:mm:ss')) -Key 'PFWIPE' -Priority 3
-            } else {
-
-                $det = "$($rep.BulkPrefetchDeleteCount) .pf deleted in <5s ($remainCount remain, $olderCount older$oldestStr) - cleaner or OS cleanup"
-                $specialRows.Add([PSCustomObject]@{
-                    Severity = 'review'
-                    Tag      = 'pf-clear'
-                    Title    = 'Prefetch bulk delete'
-                    Right    = $tsRight
-                    SubLines = @(@{ Text = $det; Token = 'CoolMist' })
-                })
-                Add-Med "Prefetch bulk delete at $($rep.BulkPrefetchDeleteTime.ToString('HH:mm:ss')): $det"
+        $script:Stats.Volumes++
+        if ($rep.OldestRecordTime) {
+            if ($rep.OldestRecordTime -gt $SinceTime) {
+                $script:Stats.Limits += "USN $($rep.Drive) partial history"
+                Write-Row passive 'coverage' "$($rep.Drive) first retained record" -At $rep.OldestRecordTime
             }
+        } else {
+            $script:Stats.Limits += "USN $($rep.Drive) · coverage unknown"
+            Write-Row passive 'coverage' "$($rep.Drive) no retained timestamp"
         }
 
-        foreach ($ev in $rep.Events) { $allEvents.Add($ev) }
+        foreach ($ev in $rep.Events) { if (Test-ScanTime $ev.LastTime) { $allEvents.Add($ev) } }
     }
 
-    Write-Section '05' 'USN Journal' ($scanNotes -join " $($script:GlyphDot) ")
-
-    if ($allEvents.Count -eq 0 -and $specialRows.Count -eq 0) {
-        Write-Clean 'no deleted macros, script activity, or trace wipes'
-        return
+    if ($script:Stats.Volumes -and !$allEvents.Count) {
+        if ($script:Stats.Limits -like 'USN*') { Write-Row passive 'coverage' 'No matches in retained records' }
+        else { Write-Clean 'no matching file changes' }
     }
+    Write-UsnTimeline -Events $allEvents -BootTime $BootTime
+}
 
-    foreach ($sr in $specialRows) {
-        Write-Row -Severity $sr.Severity -Tag $sr.Tag -Title $sr.Title -Right $sr.Right -SubLines $sr.SubLines
+function Write-UsnTimeline {
+    param($Events, [datetime]$BootTime)
+    $Events=@($Events | Where-Object { Test-ScanTime $_.LastTime })
+    $script:Stats.Usn = $Events.Count
+    if (!$Events.Count) { return }
+
+    $sort = @(
+        @{Expression={$_.LastTime.ToUniversalTime().Ticks};Descending=$true}
+        @{Expression={$_.Drive};Descending=$false}
+        @{Expression={$_.Sequence};Descending=$true}
+        @{Expression={$_.FullPath};Descending=$false}
+    )
+    $sorted = @($Events | Sort-Object -Property $sort)
+    foreach ($record in $sorted) {
+        if ($record.MatchCategory) { Save-UsnChange $record }
+
     }
+    if (!$AllMatches -and $script:Stats.Usn -gt 30) {
+        Write-Row passive 'limit' 'More file changes available with -AllMatches'
+    }
+    $shown = 0
+    $usnLabel = Get-UsnLabelWidth
+    foreach ($ev in $sorted) {
+        if (!$AllMatches -and $shown -ge 30) { break }
+        $shown++
 
-    $dedupedEvents = [Collections.Generic.List[object]]::new()
-    $dbGroups      = @{}
-    foreach ($ev in ($allEvents | Sort-Object LastTime -Descending)) {
-        $evDel = (($ev.CombinedReasons -band 0x00000200) -ne 0) -or (-not $ev.StillExists)
-        $evWal = $ev.FileName -match '(?i)-(wal|shm)$'
-        if ($ev.MatchCategory -eq 'SuiteConfig' -and -not ($evDel -and -not $evWal) -and $ev.FullPath -match '(?i)^(.+\.db)(?:-wal|-shm)?$') {
-            $baseDb = $Matches[1].ToUpperInvariant()
-            if (-not $dbGroups.ContainsKey($baseDb)) {
-                $dbGroups[$baseDb] = $ev
-                $dedupedEvents.Add($ev)
-            }
-            continue
+        $stamp = $ev.LastTime.ToString('dd.MM.yyyy HH:mm:ss',[cultureinfo]::InvariantCulture)
+
+        $deleted = ($ev.CombinedReasons -band 0x200) -ne 0
+        $wal = $ev.FileName -match '-(wal|shm)$'
+        $mainDelete = $ev.MatchCategory -eq 'SuiteConfig' -and $deleted -and !$wal
+        $high = $ev.FileName -notmatch '\.(ahk|au3)$' -and ($ev.IsMacroPrefetchDelete -or $mainDelete -or
+            ($ev.MatchCategory -eq 'MacroBinary' -and ($deleted -or $ev.LastTime -ge $BootTime)))
+        $severity = if ($high) {'high'} elseif ($deleted) {'review'} else {'passive'}
+        $action = (Format-UsnReasons $ev.CombinedReasons) -replace '\+', ' + '
+        $hint = Get-FileHint -FileName $ev.FileName -Category $ev.MatchCategory -IsDeleted:$deleted
+        if ($ev.MatchCategory -eq 'VendorFile') { $hint = 'profile file' }
+        if ($ev.IsMacroPrefetchDelete) { $hint = 'Prefetch file · matching software name' }
+        if ($wal -and $deleted -and $ev.FileName -eq 'settings.db-wal') { $hint = 'G HUB WAL · possible cleanup' }
+        $hint = $hint -replace ' deleted$','' -replace ' changed$',''
+        $location = if ($ev.FullPath) { $ev.FullPath } else { $ev.FileName }
+        if (!$ev.StillExists -and !$deleted) { $location += ' [gone]' }
+        $tag = if ($ev.MatchCategory -in 'MacroPrefetchDeleted','PrefetchDeleted') { 'pf-del' } else { $action }
+        $extra = @()
+        if ($action.Length -gt 12 -and $tag -ne 'pf-del') {
+            $tag = if ($deleted) { 'deleted' } elseif ($action -match 'renamed') { 'renamed' } else { 'changed' }
+            $extra += $action
         }
-        $dedupedEvents.Add($ev)
-    }
-
-    foreach ($ev in ($dedupedEvents | Select-Object -First 30)) {
-        $inSess          = $ev.LastTime -ge $BootTime
-        $isDeleted       = (($ev.CombinedReasons -band 0x00000200) -ne 0) -or (-not $ev.StillExists)
-        $isWalCompanion  = $ev.FileName -match '(?i)-(wal|shm)$'
-        $isMainConfigDel = ($ev.MatchCategory -eq 'SuiteConfig') -and $isDeleted -and (-not $isWalCompanion)
-        $reasons         = Format-UsnReasons $ev.CombinedReasons
-        $hint            = Get-FileHint -FileName $ev.FileName -Category $ev.MatchCategory -IsDeleted:$isDeleted
-        $isHigh          = $ev.IsMacroPrefetchDelete -or $isMainConfigDel -or ($ev.MatchCategory -in @('MacroScript', 'MacroBinary') -and ($isDeleted -or $inSess))
-
-        $tag = if ($ev.IsMacroPrefetchDelete)               { 'pf-del' }
-               elseif ($isMainConfigDel)                    { 'deleted' }
-               elseif ($isDeleted -and -not $isWalCompanion){ 'deleted' }
-               elseif ($ev.MatchCategory -eq 'SuiteConfig') { 'config' }
-               elseif ($inSess)                             { 'session' }
-               else                                         { 'history' }
-
-        $tsStr    = '{0:dd.MM HH:mm} ({1})' -f $ev.LastTime, (Format-Age $ev.LastTime)
-        $pathDisp = if (-not $ev.StillExists) { "$($ev.FullPath) [gone]" } else { $ev.FullPath }
-        $pathTok  = if (-not $ev.StillExists) { $(if ($isHigh) { 'AlertNote' } else { 'Sky' }) } else { 'Steel' }
-        $subs     = @(
-            @{ Text = "$reasons $($script:GlyphDot) $hint"; Token = $(if ($isHigh) { 'AlertNote' } else { 'CoolMist' }) }
-            @{ Text = $pathDisp; Token = $pathTok }
-        )
-
-        Write-Row -Severity $(if ($isHigh) { 'high' } else { 'review' }) -Tag $tag -Title $ev.FileName -Right $tsStr -SubLines $subs
-
-        if ($ev.IsMacroPrefetchDelete)               { Add-High -Tag 'pf-del' -Title $ev.FileName -Detail 'macro prefetch file deleted (trace cleanup)' -Time ($ev.LastTime.ToString('HH:mm')) -Key $ev.FullPath -Priority 3 }
-        elseif ($isMainConfigDel)                    { Add-High -Tag 'deleted' -Title $ev.FileName -Detail "$hint $($script:GlyphDot) $($ev.FullPath)" -Time ($ev.LastTime.ToString('HH:mm')) -Key "DELCFG|$($ev.FullPath)" -Priority 3 }
-        elseif ($isDeleted -and $isHigh)             { Add-High -Tag 'deleted' -Title $ev.FileName -Detail "$hint $($script:GlyphDot) $($ev.FullPath)" -Time ($ev.LastTime.ToString('HH:mm')) -Key $ev.FullPath -Priority 2 }
-        elseif ($ev.MatchCategory -eq 'SuiteConfig') { Add-Med  "$($ev.FileName) ($($ev.LastTime.ToString('HH:mm'))): $hint" }
-        elseif ($inSess)                             { Add-High -Tag 'usn' -Title $ev.FileName -Detail "$reasons $($script:GlyphDot) $($ev.FullPath)" -Time ($ev.LastTime.ToString('HH:mm')) -Key $ev.FullPath -Priority 2 }
-        else                                         { Add-Med  "Earlier macro file activity ($reasons): $($ev.FullPath)" }
+        if ($ev.MatchCategory -in 'UnknownPath','MacroBinary' -or $ev.IsMacroPrefetchDelete -or ($wal -and $deleted)) {
+            $extra += $hint
+        }
+        if ($ev.FullPath -and $ev.FileName -and $location.Length + $stamp.Length + [Math]::Max($usnLabel,$tag.Length+4) + 3 -gt $script:UiWidth) {
+            $extra = @(@{Text=$location;Token='CoolMist'}) + $extra
+            $location = $ev.FileName
+        }
+        $mark = $ev.MatchCategory -eq 'MacroScript' -and ($deleted -or $ev.LastTime -ge $BootTime)
+        Write-Row -Severity $severity -Tag $tag -Title $location -At $ev.LastTime -Sequence $ev.Sequence -SubLines $extra -Highlight:$mark
     }
 }
 
-function Parse-LghubMacros([string]$Text) {
-    $result = @{}
-    if ([string]::IsNullOrEmpty($Text)) { return $result }
-    $rx = [regex]::Matches($Text, '(?s)"type"\s*:\s*"(SEQUENCE|REPEAT_WHILE_HOLDING|TOGGLE|NO_REPEAT)"\s*\}\s*,\s*"name"\s*:\s*"([^"]{1,60})"([^}]{0,80})')
-    foreach ($m in $rx) {
-        if ($m.Groups[3].Value -match '"readOnly"\s*:\s*true') { continue }
-        $name = $m.Groups[2].Value
-        if (-not $name -or $result.ContainsKey($name)) { continue }
+function Get-GHubKeyName([int]$Code) {
+    if ($Code -ge 58 -and $Code -le 69) { return "F$($Code-57)" }
+    if ($Code -ge 104 -and $Code -le 115) { return "F$($Code-91)" }
+    if ($Code -ge 4 -and $Code -le 29) { return [string][char]($Code+61) }
+    if ($Code -ge 30 -and $Code -le 38) { return [string]($Code-29) }
+    $names=@{39='0';40='Enter';41='Esc';42='Backspace';43='Tab';44='Space';79='Right';80='Left';81='Down';82='Up'}
+    if ($names.ContainsKey($Code)) { return $names[$Code] }
+    return "key usage $Code"
+}
 
-        $typeLabel = switch ($m.Groups[1].Value) {
-            'REPEAT_WHILE_HOLDING' { 'hold-repeat' }
-            'TOGGLE'               { 'toggle' }
-            'NO_REPEAT'            { 'single-run' }
-            default                { 'sequence' }
+function Get-GHubLayouts($Settings, [string]$DepotRoot) {
+    $known = @{}
+    foreach ($device in $Settings.'devices/known'.knownList) {
+        if ($device.modelId) { $known[$device.modelId] = $device }
+        if ($device.baseModelId) { $known[$device.baseModelId] = $device }
+    }
+    $slots = @{}
+    if (!$known.Count -or !(Test-Path -LiteralPath $DepotRoot)) { return $slots }
+    $depots = Get-ChildItem -LiteralPath $DepotRoot -Directory -ErrorAction SilentlyContinue |
+        Where-Object { !($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | Sort-Object LastWriteTime -Descending
+    foreach ($depot in $depots) {
+        foreach ($dir in (Get-ChildItem -LiteralPath $depot.FullName -Directory -ErrorAction SilentlyContinue)) {
+            if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            $manifestPath = Join-Path $dir.FullName 'manifest.json'
+            if (![IO.File]::Exists($manifestPath)) { continue }
+            try {
+                $manifest = Read-TextShared $manifestPath 1MB | ConvertFrom-Json -ErrorAction Stop
+                $devices = @($manifest.devices | Where-Object { $_.modelId -and $known.ContainsKey($_.modelId) } |
+                    ForEach-Object { $known[$_.modelId] } | Sort-Object baseModelId,type -Unique)
+                if (!$devices.Count) { continue }
+                $meta = Read-TextShared (Join-Path $dir.FullName 'metadata.json') 4MB | ConvertFrom-Json -ErrorAction Stop
+                $defaults = $null
+                $config = Join-Path $dir.FullName 'default_configurations.json'
+                if ([IO.File]::Exists($config)) {
+                    try { $defaults = Read-TextShared $config 4MB | ConvertFrom-Json -ErrorAction Stop } catch {}
+                }
+                $inputs = @{}
+                foreach ($conf in $defaults.defaultConfigurations) {
+                    if ($conf.header.type -ne 'InputConfiguration') { continue }
+                    $groups = $conf.settings.layerMap.LAYER_BASE.localSettings.assignments
+                    foreach ($prop in $groups.PSObject.Properties) {
+                        $group = $prop.Value
+                        if ($group.category -notin 'G_KEY','MOUSE_BUTTON') { continue }
+                        foreach ($part in $group.inputAssignments.PSObject.Properties) {
+                            $inputDef = $part.Value
+                            $factory = $inputDef.modifierAssignments.'0'.eventAssignments.'1'.macroId
+                            if ($factory -match '^0f82f693-5b78-4cf5-867e-(01|02)([0-9a-f]{2})00000000$') {
+                                $inputs["$($group.category)/$($inputDef.inputId)"] = @{Page=$Matches[1];Code=[Convert]::ToInt32($Matches[2],16)}
+                            }
+                        }
+                    }
+                }
+                $models = @($devices | ForEach-Object { if ($_.baseModelId) { $_.baseModelId } else { $_.modelId } } | Sort-Object -Unique)
+                $model = (($models -join '/').ToUpperInvariant() -replace '_',' ')
+                $types = @($devices.type | Sort-Object -Unique)
+                $kind = if ($types.Count -eq 1) { [string]$types[0] } else { 'DEVICE' }
+                foreach ($image in $meta.images) {
+                    foreach ($entry in $image.assignments) {
+                        $slot = [string]$entry.slotId
+                        if (!$slot -or $slots.ContainsKey($slot)) { continue }
+                        $button = "unresolved key"
+                        if ($slot -match '_g(\d+)_m\d+$') {
+                            $index = $Matches[1]
+                            $button = "unresolved key G$index"
+                            if ($kind -eq 'KEYBOARD') {
+                                $factory = $inputs["G_KEY/$index"]
+                                # Cross-check the key against the keyboard layout, not the macro output.
+                                $layoutCode = $null
+                                foreach ($zone in $image.zones) {
+                                    if ($zone.id -ne 'PERKEY_KEYBOARD' -or !$entry.marker) { continue }
+                                    foreach ($key in $zone.components) {
+                                        foreach ($shape in $key.renderings) {
+                                            $r = $shape.rect
+                                            if ($r -and $entry.marker.x -ge $r.x -and $entry.marker.x -lt ($r.x+$r.width) -and
+                                                $entry.marker.y -ge ($r.y-10) -and $entry.marker.y -lt ($r.y+$r.height)) {
+                                                $layoutCode = [int]$key.id
+                                            }
+                                        }
+                                    }
+                                }
+                                if ($factory.Page -eq '01' -and $factory.Code -eq $layoutCode) { $button = Get-GHubKeyName $layoutCode }
+                            } elseif ($kind -eq 'MOUSE') {
+                                $factory = $inputs["MOUSE_BUTTON/$index"]
+                                if ($factory.Page -eq '02') {
+                                    $button = switch ($factory.Code) {
+                                        1 {'Left button'} 2 {'Right button'} 3 {'Middle button'}
+                                        4 {'Button 4 (Back)'} 5 {'Button 5 (Forward)'} default { "unresolved key G$index" }
+                                    }
+                                }
+                            }
+                        }
+                        $slots[$slot] = "$kind · $model · $button"
+                    }
+                }
+            } catch { continue }
         }
-        $ctxStart = [Math]::Max(0, $m.Index - 1800)
-        $ctx = $Text.Substring($ctxStart, $m.Index - $ctxStart)
-        $lastMacroStart = $ctx.LastIndexOf('"macro"')
-        if ($lastMacroStart -ge 0) { $ctx = $ctx.Substring($lastMacroStart) }
+    }
+    return $slots
+}
 
+function Get-GHubAssignments($Settings, [string]$DepotRoot) {
+    $cards = @($Settings.cards.cards | Where-Object {
+        $_.id -and !$_.readOnly -and $_.macro -and
+        ($_.macro.type -in 'SEQUENCE','NO_REPEAT','TOGGLE','REPEAT_WHILE_HOLDING' -or $_.macro.sequence)
+    })
+    if (!$cards.Count) { return }
+    $layouts = Get-GHubLayouts $Settings $DepotRoot
+    $apps=@{}
+    foreach ($app in $Settings.applications.applications) {
+        if ($app.applicationId) { $apps[$app.applicationId] = [string]$app.name }
+    }
+    $bindings=@{}
+    foreach ($profile in $Settings.profiles.profiles) {
+        $appName = $apps[[string]$profile.applicationId]
+        if ($appName -eq 'APPLICATION_NAME_DESKTOP') { $appName='Desktop' }
+        $profileName = if ($profile.name -eq 'PROFILE_NAME_DEFAULT') { 'Default' } else { $profile.name }
+        $context = (@($appName,$profileName) | Where-Object { $_ }) -join ' / '
+        if (!$context) { $context='unnamed profile' }
+        foreach ($assignment in $profile.assignments) {
+            if (!$assignment.cardId) { continue }
+            $slot = [string]$assignment.slotId
+            $base = $slot -replace '_shifted$',''
+            $target = $layouts[$base]
+            $mapped = $target -and $target -notmatch 'unresolved|^DEVICE\b|key usage '
+            if (!$target) {
+                $target='unresolved device or key'
+                foreach ($dev in $Settings.'devices/known'.knownList) {
+                    if ($dev.baseModelId -and $base.StartsWith($dev.baseModelId+'_',[StringComparison]::OrdinalIgnoreCase)) {
+                        $target="$($dev.type) · $($dev.baseModelId) · unresolved key"
+                        break
+                    }
+                }
+            }
+            if ($slot -match '_shifted$') { $target += ' · G-Shift' }
+            $disabled = ([string]$assignment.disabled -in '1','true' -or [string]$assignment.enabled -in '0','false' -or
+                         [string]$profile.disabled -in '1','true' -or [string]$profile.enabled -in '0','false')
+            $state = if ($disabled) {'DISABLED'} elseif (!$mapped) {'UNRESOLVED'} else {'BOUND'}
+            if ($disabled) { $target += ' · disabled' }
+            $saved = "$context · $slot"
+            if ($null -ne $profile.activeForApplication) {
+                $saved += $(if ([string]$profile.activeForApplication -in '1','true') { ' · selected for app' } else { ' · not selected for app' })
+            }
+            if (!$bindings.ContainsKey($assignment.cardId)) { $bindings[$assignment.cardId]=@() }
+            $bindings[$assignment.cardId] += [pscustomobject]@{State=$state;Target=$target;Context=$saved}
+        }
+    }
+    foreach ($card in $cards) {
+        $actions = @()
+        $steps = [Collections.Generic.List[string]]::new()
+        $keys = @()
+        $delays = @()
+        $sequence = $card.macro.sequence
+        foreach ($phase in 'pressSequence','heldSequence','releaseSequence','simpleSequence','toggleSequence') {
+            foreach ($component in $sequence.$phase.components) {
+                if ($component.keyboard) {
+                    $keyName = if ($component.keyboard.displayName) { $component.keyboard.displayName }
+                               elseif ($component.keyboard.hidUsage -match '^\d{1,4}$') { Get-GHubKeyName ([int]$component.keyboard.hidUsage) }
+                               else { '?' }
+                    $press = if ($null -eq $component.keyboard.isDown) { ' ?' } elseif ($component.keyboard.isDown) { ' down' } else { ' up' }
+                    $steps.Add("$keyName$press")
+                    $actions += 'keyboard'
+                    $keys += $keyName
+                }
+                if ($component.mouse -or $component.mouseButton) {
+                    $actions += 'mouse'
+                    $button = if ($component.mouse.button) {$component.mouse.button} elseif ($component.mouseButton.button) {$component.mouseButton.button} else {'?'}
+                    $steps.Add("mouse $button")
+                }
+                if ($null -ne $component.delay.durationMs) { $delays += $component.delay.durationMs }
+            }
+        }
+        $output = ($actions | Select-Object -Unique) -join ' + '
+        if (!$output) { $output='unresolved actions' }
+        if ($keys) { $output += ' · ' + (($keys | Select-Object -Unique) -join ' / ') }
+        $mode = [string]$card.macro.type
+        if ($sequence.useRepeatActions) { $mode += ' · repeat' }
+        if ($sequence.useDefaultDelay -and $null -ne $sequence.defaultDelay) { $mode += " · $($sequence.defaultDelay) ms default" }
+        elseif ($delays) { $mode += " · $(($delays | Measure-Object -Minimum).Minimum) ms min" }
+        $lines = @()
+        $links = @($bindings[$card.id] | Where-Object { $_ })
+        $bound = @($links | Where-Object State -eq 'BOUND')
+        $state = if ($bound.Count) { 'BOUND' } elseif ($links.State -contains 'UNRESOLVED') { 'UNRESOLVED' }
+                 elseif ($links.Count) { 'DISABLED' } else { 'UNASSIGNED' }
+        if ($links.Count) {
+            foreach ($link in $links) {
+                $lines += "Trigger   $($link.Target)"
+                $lines += "Profile   $($link.Context)"
+            }
+        }
+        else { $lines += 'Trigger   No assignment found in saved profiles' }
+        $lines += "Output    $output"
+        $lines += "Mode      $mode"
+        if ($AllMatches -and $steps.Count) {
+            $lines += "Actions   $($steps -join ' / ')"
+            if ($steps -match ' \?') { $lines += '? = direction or button not recorded' }
+        }
+        [pscustomobject]@{Name=$card.name; Id=$card.id; Lines=$lines; State=$state; Links=$links; Bound=($bound.Count -gt 0)}
+    }
+}
+
+function Read-GHubAssignments([string]$Path) {
+    $json = [MacroDetector.GHubData]::Read($Path)
+    $settings = ConvertFrom-Json -InputObject $json -ErrorAction Stop
+    if ($null -eq $settings.cards.cards -or $null -eq $settings.profiles.profiles) { throw 'Unsupported G HUB settings layout' }
+    Get-GHubAssignments $settings (Join-Path $env:ProgramData 'LGHUB\depots')
+}
+
+function Get-CanonicalValue($Value) {
+    if ($null -eq $Value) { return 'null' }
+    if ($Value -is [array]) {
+        $items = foreach ($v in $Value) { Get-CanonicalValue $v }
+        return '['+($items -join ',')+']'
+    }
+    if ($Value -is [pscustomobject]) {
+        $items = foreach ($p in ($Value.PSObject.Properties | Sort-Object Name)) {
+            (ConvertTo-Json $p.Name -Compress)+':'+(Get-CanonicalValue $p.Value)
+        }
+        return '{'+($items -join ',')+'}'
+    }
+    return ConvertTo-Json -InputObject $Value -Compress
+}
+
+function Parse-LghubMacros([string]$Text,[switch]$Records) {
+    $result=@{}
+    $data=ConvertFrom-Json -InputObject $Text -ErrorAction Stop
+    if ($data.cards -and $null -ne $data.cards.cards) { $cards=$data.cards.cards }
+    elseif ($Records) { throw 'Unknown G HUB layout' }
+    else { $cards=$data }
+    foreach ($card in $cards) {
+        if ($card.readOnly -or !$card.macro -or !$card.name) { continue }
+        $typeLabel = switch ($card.macro.type) {
+            'REPEAT_WHILE_HOLDING' { 'hold-repeat' }
+            'TOGGLE' { 'toggle' }
+            'NO_REPEAT' { 'single-run' }
+            'SEQUENCE' { 'sequence' }
+            default { if ($card.macro.sequence) { 'sequence' } }
+        }
+        if (!$typeLabel) { continue }
+        $key = if ($card.id) { "id/$($card.id)" } else { [string]$card.name }
+        $base=$key; $i=1
+        while ($result.ContainsKey($key)) { $i++; $key="$base#$i" }
         $traits = [Collections.Generic.List[string]]::new()
+        $ctx=ConvertTo-Json -InputObject $card.macro -Compress -Depth 80
         $traits.Add($typeLabel)
         if ($ctx -match '"useRepeatActions"\s*:\s*true') { $traits.Add('repeat') }
         if ($ctx -match '"mouse"\s*:\s*\{|"mouseButton"|"primaryClick"|"secondaryClick"') { $traits.Add('mouse clicks') }
@@ -2806,27 +3464,61 @@ function Parse-LghubMacros([string]$Text) {
 
         $keys = @([regex]::Matches($ctx, '"displayName"\s*:\s*"([^"]{1,16})"') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique -First 5)
         if ($keys.Count -gt 0) { $traits.Add('keys: ' + ($keys -join '/')) }
-
-        $result[$name] = ($traits -join ', ')
+        $spec = $traits -join ', '
+        if ($Records) {
+            $result[$key]=@{Name=[string]$card.name; Spec=$spec; Signature=(Get-CanonicalValue $card.macro); Stable=[bool]$card.id}
+        } else { $result[$key]=$spec }
     }
     return $result
 }
 
 function Analyze-ScriptFile([string]$Path, [string]$ProfileType) {
     $ext = [IO.Path]::GetExtension($Path).ToUpperInvariant()
-    if ($ext -in @('.MGN', '.AMC', '.BWP')) { return @{ HasMacro = $true; Detail = 'Bloody mouse macro script' } }
-    if ($ext -eq '.REC')                    { return @{ HasMacro = $true; Detail = 'TinyTask recorded macro' } }
-    if ($ext -eq '.REWASD')                 { return @{ HasMacro = $true; Detail = 'reWASD remapping/macro config' } }
-    if ($ext -in @('.MCR', '.PMC', '.TKM', '.MG', '.RMS', '.MMMAC', '.PR0', '.CUEPROFILE', '.MACRO', '.XMBCS', '.XMBS')) {
-        return @{ HasMacro = $true; Detail = "dedicated macro file ($($ext.ToLower()))" }
+    if ($ext -in @('.MGN','.AMC','.BWP','.REC','.REWASD','.MCR','.PMC','.TKM','.MG','.RMS','.MMMAC','.PR0','.CUEPROFILE','.MACRO','.XMBCS','.XMBS')) {
+        return @{ HasMacro = $false; Candidate = $true; Detail = "$ext file · extension only" }
     }
 
     $txt = Read-TextShared -Path $Path -MaxBytes 4194304
-    if ($null -eq $txt -or $txt.Length -eq 0) { return @{ HasMacro = $false; Detail = '' } }
+    if ($null -eq $txt) { return @{ HasMacro = $false; Detail = 'unreadable' } }
+    try {
+        if ([IO.FileInfo]::new($Path).Length -gt 4MB -and $ProfileType -ne 'STEELSERIES') {
+            if ($script:Stats.Limits -notcontains 'Large configs') { $script:Stats.Limits += 'Large configs' }
+        }
+    } catch { $script:ConfigSkips++ }
+    if ($txt.Length -eq 0) { return @{ HasMacro = $false; Detail = '' } }
 
     if ($ext -eq '.AHK' -or $ext -eq '.AU3') {
-        $hasClick  = $txt -match '(?i)\b(Click|MouseClick|MouseMove|DllCall.*mouse_event|SendInput|SendPlay|SendEvent)\b'
-        $hasLoop   = $txt -match '(?i)\b(Loop|While|SetTimer)\b'
+        # Treat quoted arguments as text except for input commands. Check loop scope, not file-wide coincidence.
+        $txt = $txt -replace '(?ms)^[ \t]*/\*.*?^[ \t]*\*/','' -replace '(?ims)^[ \t]*#(?:cs|comments-start)\b.*?^[ \t]*#(?:ce|comments-end)\b',''
+        $clean = [Collections.Generic.List[string]]::new()
+        $depth=0; $pending=$false; $loops=@(); $linked=$false; $hasClick=$false
+        $autoIt=$false
+        foreach ($raw in ($txt -split '\r?\n')) {
+            $line = ($raw -replace '(?i)\b(Send(?:Input|Event|Play|Raw)?|ControlSend)\b[ \t,(]*["''][^"''\r\n]*\{(?:Click|LButton|RButton)\b[^"''\r\n]*["'']',' SendMouseAction ' -replace '(?i)\bDllCall\s*\(\s*["''](?:user32\\)?mouse_event["'']',' MouseEventCall ' -replace '"(?:`.|""|[^"])*"|''(?:`.|''''|[^''])*''',' ' -replace '(?:^|\s);.*$','').Trim()
+            if (!$line) { continue }
+            $clean.Add($line)
+            $cmd = ($line -replace '^.*?::','').Trim()
+            if ($cmd -match '^\s*(WEnd|Next|Until)\b') { $autoIt=$false }
+            while ($cmd.StartsWith('}')) { $depth=[math]::Max(0,$depth-1); $cmd=$cmd.Substring(1).Trim() }
+            $loops=@($loops | Where-Object { $_ -le $depth })
+            $repeat=($cmd -match '^(?:Loop|While|For|Do)\b')
+            if ($repeat -and $ext -eq '.AU3') { $autoIt=$true }
+            $timer=($cmd -match '^SetTimer\b[,\s(]+(?:Click|MouseClick|SendMouseAction)\b')
+            $click=($timer -or $cmd -match '(?:^|[{=>]\s*|\bThen\s+)(?:Click|MouseClick|MouseDown|MouseEventCall|SendMouseAction)\b|\bSend(?:Input|Event|Play)?[,\s(]+\{(?:Click|LButton|RButton)\b')
+            if ($click) {
+                $hasClick=$true
+                if ($autoIt -or $timer -or $pending -or $loops.Count -or ($repeat -and $cmd.Contains('{'))) { $linked=$true }
+            }
+            $scope=$pending -or $repeat
+            $pending=$repeat -and !$cmd.Contains('{')
+            $braces=$cmd -replace '\{(?:Click|LButton|RButton)\b[^}]*\}',''
+            foreach ($brace in [regex]::Matches($braces,'[{}]')) {
+                if ($brace.Value -eq '{') { $depth++; if ($scope) { $loops+=$depth; $scope=$false } }
+                else { $depth=[math]::Max(0,$depth-1); $loops=@($loops | Where-Object {$_ -le $depth}) }
+            }
+        }
+        $txt = $clean -join "`n"
+        $hasLoop   = $txt -match '(?i)\b(Loop|While|SetTimer|For|Do)\b'
         $hasSleep  = $txt -match '(?i)\bSleep\b'
         $hasHotkey = $txt -match '(?m)^[^\r\n;]+::'
         $parts = [Collections.Generic.List[string]]::new()
@@ -2837,12 +3529,16 @@ function Analyze-ScriptFile([string]$Path, [string]$ProfileType) {
             if ($sm.Success) { $parts.Add("sleep $($sm.Groups[1].Value)ms") } else { $parts.Add('sleep') }
         }
         if ($hasHotkey) { $parts.Add('hotkey') }
-        if ($parts.Count -eq 0) { return @{ HasMacro = $false; Detail = '' } }
-        $kind = if ($hasClick -and $hasLoop) { 'likely autoclicker/macro' } elseif ($hasClick -or $hasLoop) { 'automation script' } else { 'hotkey script' }
-        return @{ HasMacro = $true; Detail = "$kind ($($parts -join ', '))" }
+        if ($parts.Count -eq 0) { return @{ HasMacro = $false; Detail = 'no matching commands' } }
+        $kind = if ($linked) { 'click and loop markers' } elseif ($hasClick -or $hasLoop) { 'automation script' } else { 'hotkey script' }
+        return @{ HasMacro = $linked; Detail = "$kind ($($parts -join ', '))" }
     }
 
-    if ($ProfileType -eq 'ATTACKSHARK' -and $ext -eq '.DATA') {
+    if ($ext -in '.INI','.CFG','.LUA') {
+        $txt = $txt -replace '(?ms)--\[\[.*?\]\]|/\*.*?\*/','' -replace '(?m)(?:^|[ \t]+)(?:;|#|//|--)[^\r\n]*',''
+    }
+    if ($ext -in '.XML','.CUECFG') { $txt = $txt -replace '(?s)<!--.*?-->','' }
+    if ($ProfileType -eq 'ATTACKSHARK'  -and $ext -eq '.DATA') {
         if ([IO.Path]::GetFileName($Path) -ieq 'macro.data') {
             $fi = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
             if ($fi -and $fi.Length -gt 0) {
@@ -2858,7 +3554,7 @@ function Analyze-ScriptFile([string]$Path, [string]$ProfileType) {
                         $nulIdx  = $rawName.IndexOf([char]0)
                         $mName   = if ($nulIdx -ge 0) { $rawName.Substring(0, $nulIdx).Trim() } else { $rawName.Trim() }
                         $evCount = [BitConverter]::ToInt32($raw, $off + 52)
-                        if ($mName -or ($evCount -gt 0 -and $evCount -le 46)) {
+                        if ($evCount -gt 0 -and $evCount -le 46) {
                             $minDelay = $null
                             $lim = [Math]::Min($evCount, 46)
                             for ($j = 0; $j -lt $lim; $j++) {
@@ -2872,67 +3568,52 @@ function Analyze-ScriptFile([string]$Path, [string]$ProfileType) {
                             $parsed.Add($(if ($parts.Count) { "$lbl ($($parts -join ', '))" } else { $lbl }))
                         }
                     }
-                } catch {}
+                } catch { $script:ConfigSkips++ }
                 $desc = if ($parsed.Count -gt 0) { 'Attack Shark macro: ' + (($parsed | Select-Object -First 6) -join ', ') }
-                        else { "saved mouse macros ($($fi.Length) bytes)" }
-                return @{ HasMacro = $true; Detail = $desc }
+                        else { "macro.data ($($fi.Length) bytes) · no recognized events" }
+                return @{ HasMacro = ($parsed.Count -gt 0); Candidate=($parsed.Count -eq 0); Detail = $desc }
             }
         }
         return @{ HasMacro = $false; Detail = '' }
     }
 
     if ($ProfileType -eq 'XMBC' -and $ext -eq '.XML') {
-        if ($txt -match '(?i)<SimulatedKeys|<AutoRepeat|<Toggle|<Method>[1-9]') {
+        if ($txt -match '(?i)<SimulatedKeys\b[^>]*>\s*[^<\s]|<(?:AutoRepeat|Toggle|Method)>\s*(?:true|[1-9]\d*)\s*<') {
             return @{ HasMacro = $true; Detail = 'simulated keystrokes / auto-repeat configured' }
         }
         return @{ HasMacro = $false; Detail = '' }
     }
 
     if ($ProfileType -eq 'RAZER' -and ($ext -in @('.XML', '.JSON', '.DB'))) {
-        if ($txt -match '(?i)<MacroEvents>|<MacroEvent\b|"MacroEvents"\s*:\s*\[[^\]]') {
+        if ($txt -match '(?i)<MacroEvent\b(?!\s*/>)(?![^>]*>\s*</MacroEvent>)|"MacroEvents"\s*:\s*\[\s*[^\s\]]') {
             return @{ HasMacro = $true; Detail = 'Razer Synapse macro actions found' }
         }
         return @{ HasMacro = $false; Detail = '' }
     }
 
     if ($ProfileType -eq 'ICUE' -and ($ext -in @('.DB', '.JSON', '.CUECFG', '.XML'))) {
-        if ($txt -match '(?i)"macroEvents"\s*:\s*\[[^\]]|<MacroAction|MacroRepeatMode') {
+        if ($txt -match '(?i)"macroEvents"\s*:\s*\[\s*[^\s\]]|<MacroAction\b(?!\s*/>)(?![^>]*>\s*</MacroAction>)') {
             return @{ HasMacro = $true; Detail = 'Corsair iCUE macro actions found' }
         }
         return @{ HasMacro = $false; Detail = '' }
     }
 
     if ($ProfileType -eq 'STEELSERIES' -and $ext -eq '.DB') {
-        $ol = [MacroDetector.NativeEngineV5]::ReadSqliteWithWal($Path)
-        if ($ol.Success -and $ol.EffectiveText -match '(?i)"macro"\s*:\s*\{[^\}]{10,}|"macro_events"') {
-            return @{ HasMacro = $true; Detail = 'SteelSeries GG macro configured in database' }
+        $ol = [MacroDetector.V10.NativeEngine]::ReadSqliteWithWal($Path)
+        if (!$ol.Success) { $script:ConfigSkips++ }
+        if ($ol.Success -and $ol.EffectiveText -match '(?i)"macro"\s*:\s*\{\s*"[^"]+"\s*:|"macro_events"\s*:\s*\[\s*[^\s\]]') {
+            return @{ HasMacro = $false; Candidate = $true; Detail = 'SteelSeries GG macro markers in database · verify in app' }
         }
         return @{ HasMacro = $false; Detail = '' }
     }
 
     if ($ext -in @('.JSON', '.XML', '.INI', '.CFG', '.LUA')) {
-        if ($txt -match '(?i)"macros"\s*:\s*\[\s*\{|<Macro\b[^>]*Name=|RepeatWhileHolding|AutoClick|MacroDelay') {
-            return @{ HasMacro = $true; Detail = 'macro definition in config' }
+        if ($txt -match '(?i)"macros"\s*:\s*\[\s*\{|<Macro\b[^>]*Name=|(?:RepeatWhileHolding|AutoClick)["'']?\s*[:=>]\s*["'']?(?:true|1|on)\b|MacroDelay["'']?\s*[:=>]\s*["'']?[1-9]\d*') {
+            return @{ HasMacro = $true; Detail = 'macro settings in config' }
         }
     }
 
     return @{ HasMacro = $false; Detail = '' }
-}
-
-function Get-SqliteSnapshotTime([string]$Text, [DateTime]$Fallback) {
-    if ([string]::IsNullOrEmpty($Text)) { return $Fallback }
-    $ms = [regex]::Matches($Text, '20[2-9]\d-\d{2}-\d{2} \d{2}:\d{2}:\d{2}')
-    if ($ms.Count -eq 0) { return $Fallback }
-    $maxStr = ''
-    foreach ($m in $ms) {
-        if ([string]::CompareOrdinal($m.Value, $maxStr) -gt 0) { $maxStr = $m.Value }
-    }
-    try {
-        $utc = [DateTime]::SpecifyKind([DateTime]::ParseExact($maxStr, 'yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture), [DateTimeKind]::Utc)
-        return $utc.ToLocalTime()
-    } catch {
-        return $Fallback
-    }
 }
 
 function Read-BytesShared([string]$Path, [int]$MaxBytes = 33554432) {
@@ -2959,146 +3640,80 @@ function Read-BytesShared([string]$Path, [int]$MaxBytes = 33554432) {
 }
 
 function Get-LghubWalTimeline([string]$DbPath) {
-    $out = [PSCustomObject]@{
-        Success = $false
-        Macros  = [Collections.Generic.List[PSCustomObject]]::new()
-    }
-    if (-not (Test-Path -LiteralPath $DbPath)) { return $out }
-
-    $dbBytes = Read-BytesShared $DbPath
-    if (-not $dbBytes -or $dbBytes.Length -lt 100) { return $out }
-    if ([Text.Encoding]::ASCII.GetString($dbBytes, 0, 15) -ne 'SQLite format 3') { return $out }
-
-    $pageSize = ([int]$dbBytes[16] -shl 8) -bor [int]$dbBytes[17]
-    if ($pageSize -eq 1) { $pageSize = 65536 }
-    if ($pageSize -lt 512 -or $pageSize -gt 65536) { return $out }
-
-    $dbMod    = (Get-Item -LiteralPath $DbPath -ErrorAction SilentlyContinue).LastWriteTime
-    $pageText = @{}
-    $dbPages  = [int]($dbBytes.Length / $pageSize)
-    for ($i = 0; $i -lt $dbPages; $i++) {
-        $pageText[$i + 1] = [Text.Encoding]::UTF8.GetString($dbBytes, $i * $pageSize, $pageSize)
-    }
-
-    $tracked = @{}
-
-    $sb0 = [Text.StringBuilder]::new($dbBytes.Length)
-    for ($i = 1; $i -le $dbPages; $i++) { [void]$sb0.Append($pageText[$i]) }
-    $baseSnap = $sb0.ToString()
-    $baseTime = Get-SqliteSnapshotTime $baseSnap $dbMod
-    $earliestTime = $baseTime
-
-    $baseMacros = Parse-LghubMacros $baseSnap
-    foreach ($name in $baseMacros.Keys) {
-        $tracked[$name] = @{
-            Spec      = $baseMacros[$name]
-            Active    = $true
-            ChangedAt = $baseTime
-            DeletedAt = $null
-            ExactTime = $true
+    $out = [pscustomobject]@{Success=$false;Macros=[Collections.Generic.List[object]]::new()}
+    try {
+        $walPath="$DbPath-wal"
+        $fi=Get-Item -LiteralPath $DbPath -ErrorAction Stop
+        if (!(Test-Path -LiteralPath $walPath)) { $out.Success=$true; return $out }
+        $wf=Get-Item -LiteralPath $walPath -ErrorAction Stop
+        if (!$wf.Length) { $out.Success=$true; return $out }
+        if ($fi.Length -gt 32MB -or $wf.Length -gt 32MB) { throw 'Size limit' }
+        $db=Read-BytesShared $DbPath
+        $wal=Read-BytesShared $walPath
+        if ($db.Length -ne $fi.Length -or $wal.Length -ne $wf.Length -or $db.Length -lt 100) { throw 'Incomplete file' }
+        $size=256*[int]$db[16]+$db[17]
+        if ($size -eq 1) { $size=65536 }
+        $limit=[MacroDetector.V10.NativeEngine]::ValidEnd($wal,$size)
+        if (!$limit -or $db.Length % $size) { throw 'Invalid WAL header' }
+        if ($limit -lt $wal.Length) {
+            $stale = $limit+16 -le $wal.Length -and
+                [BitConverter]::ToInt64($wal,$limit+8) -ne [BitConverter]::ToInt64($wal,16)
+            if (!$stale) { $script:Stats.Limits += 'G HUB history incomplete' }
         }
-    }
-
-    $walPath = "$DbPath-wal"
-    $tailOff = 0
-    $walBytes = $null
-    if (Test-Path -LiteralPath $walPath) {
-        $walBytes = Read-BytesShared $walPath
-        if ($walBytes -and $walBytes.Length -gt 32) {
-            $walMod = (Get-Item -LiteralPath $walPath -ErrorAction SilentlyContinue).LastWriteTime
-            $s1 = ([uint32]$walBytes[16] -shl 24) -bor ([uint32]$walBytes[17] -shl 16) -bor ([uint32]$walBytes[18] -shl 8) -bor [uint32]$walBytes[19]
-            $s2 = ([uint32]$walBytes[20] -shl 24) -bor ([uint32]$walBytes[21] -shl 16) -bor ([uint32]$walBytes[22] -shl 8) -bor [uint32]$walBytes[23]
-
-            $stride  = 24 + $pageSize
-            $pos     = 32
-            $pending = @{}
-            $lastCommitTime = $baseTime
-
-            while ($pos + $stride -le $walBytes.Length) {
-                $pgno   = [int](([uint32]$walBytes[$pos] -shl 24) -bor ([uint32]$walBytes[$pos+1] -shl 16) -bor ([uint32]$walBytes[$pos+2] -shl 8) -bor [uint32]$walBytes[$pos+3])
-                $dbSize = [int](([uint32]$walBytes[$pos+4] -shl 24) -bor ([uint32]$walBytes[$pos+5] -shl 16) -bor ([uint32]$walBytes[$pos+6] -shl 8) -bor [uint32]$walBytes[$pos+7])
-                $fs1    = ([uint32]$walBytes[$pos+8] -shl 24) -bor ([uint32]$walBytes[$pos+9] -shl 16) -bor ([uint32]$walBytes[$pos+10] -shl 8) -bor [uint32]$walBytes[$pos+11]
-                $fs2    = ([uint32]$walBytes[$pos+12] -shl 24) -bor ([uint32]$walBytes[$pos+13] -shl 16) -bor ([uint32]$walBytes[$pos+14] -shl 8) -bor [uint32]$walBytes[$pos+15]
-                if ($fs1 -ne $s1 -or $fs2 -ne $s2 -or $pgno -le 0) { break }
-
-                $pending[$pgno] = [Text.Encoding]::UTF8.GetString($walBytes, $pos + 24, $pageSize)
-                $pos += $stride
-
-                if ($dbSize -gt 0) {
-                    foreach ($k in $pending.Keys) { $pageText[$k] = $pending[$k] }
-                    $pending.Clear()
-
-                    $sb = [Text.StringBuilder]::new($dbSize * $pageSize)
-                    for ($i = 1; $i -le $dbSize; $i++) {
-                        if ($pageText.ContainsKey($i)) { [void]$sb.Append($pageText[$i]) }
-                    }
-                    $snap = $sb.ToString()
-                    $cTime = Get-SqliteSnapshotTime $snap $walMod
-                    if ($cTime -lt $lastCommitTime) { $cTime = $lastCommitTime }
-                    $lastCommitTime = $cTime
-
-                    $curMacros = Parse-LghubMacros $snap
-                    foreach ($name in $curMacros.Keys) {
-                        if (-not $tracked.ContainsKey($name)) {
-                            $tracked[$name] = @{
-                                Spec      = $curMacros[$name]
-                                Active    = $true
-                                ChangedAt = $cTime
-                                DeletedAt = $null
-                                ExactTime = $true
-                            }
-                        } else {
-                            $st = $tracked[$name]
-                            if (-not $st.Active -or $st.Spec -ne $curMacros[$name]) {
-                                $st.Spec      = $curMacros[$name]
-                                $st.Active    = $true
-                                $st.ChangedAt = $cTime
-                                $st.DeletedAt = $null
-                            }
-                        }
-                    }
-                    foreach ($name in @($tracked.Keys)) {
-                        if ($tracked[$name].Active -and -not $curMacros.ContainsKey($name)) {
-                            $tracked[$name].Active    = $false
-                            $tracked[$name].DeletedAt = $cTime
-                            $tracked[$name].ExactTime = $true
-                        }
-                    }
+        $tracked=@{}; $previous=@{}; $snapCount=0
+        foreach ($image in [MacroDetector.GHubData]::Snapshots($db,$wal,$size,$limit)) {
+            $snapCount++
+            try { $now=Parse-LghubMacros ([MacroDetector.GHubData]::ReadSnapshot($image)) -Records }
+            catch {
+                if ($snapCount -eq 1) { $script:Stats.Limits += 'G HUB base snapshot'; continue }
+                throw
+            }
+            foreach ($key in $now.Keys) {
+                $c=$now[$key]
+                $edited=$false
+                if ($tracked.ContainsKey($key)) { $edited=$tracked[$key].Edited }
+                if ($previous.ContainsKey($key) -and $c.Stable -and
+                    ($previous[$key].Signature -cne $c.Signature -or $previous[$key].Name -cne $c.Name)) { $edited=$true }
+                $tracked[$key]=[pscustomobject]@{Key=$key;Name=$c.Name;Spec=$c.Spec;Edited=$edited;Removed=$false;Active=$true;Duplicate=$false}
+            }
+            foreach ($key in $previous.Keys) {
+                if (!$now.ContainsKey($key)) {
+                    $tracked[$key].Active=$false
+                    $tracked[$key].Removed=$previous[$key].Stable
                 }
             }
-            $tailOff = $pos
+            $previous=$now
         }
-    }
-
-    if ($walBytes -and $tailOff -lt $walBytes.Length) {
-        $tailText = [Text.Encoding]::UTF8.GetString($walBytes, $tailOff, $walBytes.Length - $tailOff)
-        $tailMacros = Parse-LghubMacros $tailText
-        foreach ($name in $tailMacros.Keys) {
-            if (-not $tracked.ContainsKey($name)) {
-                $tracked[$name] = @{
-                    Spec      = $tailMacros[$name]
-                    Active    = $false
-                    ChangedAt = $earliestTime
-                    DeletedAt = $earliestTime.AddSeconds(-1)
-                    ExactTime = $false
-                }
+        if ((Get-Item -LiteralPath $DbPath -ErrorAction Stop).LastWriteTimeUtc -ne $fi.LastWriteTimeUtc -or
+            (Get-Item -LiteralPath $walPath -ErrorAction Stop).LastWriteTimeUtc -ne $wf.LastWriteTimeUtc) { throw 'Changed during read' }
+        if ($snapCount -gt 1) {
+            foreach ($group in ($tracked.Values | Group-Object Name)) {
+                foreach ($c in $group.Group) { $c.Duplicate=($group.Count -gt 1); $out.Macros.Add($c) }
             }
         }
-    }
-
-    foreach ($name in $tracked.Keys) {
-        $st = $tracked[$name]
-        $out.Macros.Add([PSCustomObject]@{
-            Name      = $name
-            Spec      = $st.Spec
-            Active    = $st.Active
-            ChangedAt = $st.ChangedAt
-            DeletedAt = $st.DeletedAt
-            ExactTime = $st.ExactTime
-        })
-    }
-    $out.Success = $true
+        $out.Success=$true
+    } catch { $script:Stats.Limits += 'G HUB WAL incomplete' }
     return $out
+}
+
+function Get-ScanFiles([string]$Root,[switch]$Vendor) {
+    $q=[Collections.Generic.Queue[string]]::new()
+    $q.Enqueue($Root)
+    while ($q.Count) {
+        $dir=$q.Dequeue()
+        try {
+            $info=Get-Item -LiteralPath $dir -Force -ErrorAction Stop
+            if ($info.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Offline)) { $script:ConfigSkips++; continue }
+            foreach ($file in $info.EnumerateFileSystemInfos()) {
+                if ($file.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Offline)) {
+                    $script:Excluded++; continue
+                }
+                if ($file -is [IO.DirectoryInfo]) {
+                    $q.Enqueue($file.FullName)
+                } elseif ($Vendor -or $file.Extension -in $MacroScriptExtensions -or $file.Extension -in '.exe','.zip','.rar','.7z','.lnk') { $file }
+            }
+        } catch { $script:ConfigSkips++ }
+    }
 }
 
 function Invoke-ConfigAndScriptAudit {
@@ -3107,79 +3722,104 @@ function Invoke-ConfigAndScriptAudit {
     $findings      = [Collections.Generic.List[PSCustomObject]]::new()
     $sessionCutoff = if ($SinceTime -gt $BootTime) { $SinceTime } else { $BootTime }
 
+    $script:ConfigSkips = 0
+    $script:Excluded = 0
     $lghubDb  = "$env:LOCALAPPDATA\LGHUB\settings.db"
-    $lghubExe = 'C:\Program Files\LGHUB\lghub.exe'
+    $lghubExe = "$env:ProgramFiles\LGHUB\lghub.exe"
     $lghubInstalled = (Test-Path -LiteralPath $lghubExe) -or ($null -ne (Get-Process -Name 'lghub*' -ErrorAction SilentlyContinue))
     if (Test-Path -LiteralPath $lghubDb) {
         $dbItem  = Get-Item -LiteralPath $lghubDb -ErrorAction SilentlyContinue
         $exeItem = if (Test-Path -LiteralPath $lghubExe) { Get-Item -LiteralPath $lghubExe -ErrorAction SilentlyContinue } else { $null }
         if ($dbItem -and $dbItem.CreationTime -ge $sessionCutoff -and (-not $exeItem -or $exeItem.CreationTime -lt $BootTime.AddHours(-1))) {
             $findings.Add([PSCustomObject]@{
-                Kind     = 'cleared-macro'
+                Kind     = 'candidate'
                 Suite    = 'Logitech G HUB'
-                Title    = 'settings.db (recreated)'
+                Title    = 'settings.db (created)'
                 Spec     = ''
-                Note     = 'settings.db was freshly created after boot while G HUB was installed earlier - possible config wipe'
+                Note     = 'database created during scan window · check installation time'
                 Path     = $lghubDb
                 Modified = $dbItem.CreationTime
                 IsRecent = $true
             })
         }
-        $tl = Get-LghubWalTimeline $lghubDb
-        if ($tl.Success) {
-            foreach ($m in $tl.Macros) {
-                if ($m.Active) {
-                    $findings.Add([PSCustomObject]@{
-                        Kind     = 'active-macro'
-                        Suite    = 'Logitech G HUB'
-                        Title    = "`"$($m.Name)`""
-                        Spec     = $m.Spec
-                        Note     = 'active in G HUB right now'
-                        Path     = $lghubDb
-                        Modified = $m.ChangedAt
-                        IsRecent = ($m.ChangedAt -ge $sessionCutoff)
-                    })
-                } else {
-                    $delAt = $m.DeletedAt
-
-                    if ($delAt -lt $SinceTime) { continue }
-                    $inSess = $m.ExactTime -and ($delAt -ge $sessionCutoff)
-                    $note   = if ($inSess) { 'deleted from G HUB since boot (recovered from WAL)' }
-                              elseif ($m.ExactTime) { 'deleted before boot (recovered from WAL history)' }
-                              else { 'deleted earlier (recovered from older WAL pages)' }
-                    $findings.Add([PSCustomObject]@{
-                        Kind     = 'deleted-macro'
-                        Suite    = 'Logitech G HUB'
-                        Title    = "`"$($m.Name)`""
-                        Spec     = $m.Spec
-                        Note     = $note
-                        Path     = "$lghubDb-wal"
-                        Modified = $delAt
-                        IsRecent = $inSess
-                    })
+        $resolved = $false
+        $savedNames = @{}
+        try {
+            $saved = @(Read-GHubAssignments $lghubDb)
+            foreach ($card in $saved) {
+                $savedNames["id/$($card.Id)"] = $true
+                $findings.Add([pscustomobject]@{
+                    Kind = 'ghub'; Suite = 'Logitech G HUB'
+                    Title = ('"' + $card.Name + '"')
+                    Spec = ''; Note = ''; Details = $card.Lines
+                    Bound = $card.Bound; State=$card.State; Links=$card.Links
+                    Path = $lghubDb; Modified = $null; IsRecent = $false
+                })
+            }
+            $resolved = $true
+        } catch { $script:ConfigSkips++ }
+        # WAL frames carry no trustworthy wall-clock time. Only compare them in all-history mode.
+        if (!$script:Windowed) {
+            $tl = Get-LghubWalTimeline $lghubDb
+            if (!$tl.Success) { $script:ConfigSkips++ }
+            Save-GHubChanges $tl $savedNames $resolved $SinceTime
+            if ($tl.Success) {
+                foreach ($m in $tl.Macros) {
+                    if ($savedNames.ContainsKey($m.Key)) { continue }
+                    if ($m.Active) {
+                        $findings.Add([PSCustomObject]@{
+                            Kind     = 'candidate'
+                            Suite    = 'Logitech G HUB'
+                            Title    = "`"$($m.Name)`""
+                            Spec     = $m.Spec
+                            Note     = if ($resolved) { 'Snapshot only · absent from current macro list' } else { 'Snapshot only · assignment data unavailable' }
+                            Path     = $lghubDb
+                            Modified = $null
+                            IsRecent = $false
+                        })
+                    } else {
+                        $note = 'Missing from later WAL snapshot · time unknown'
+                        $findings.Add([PSCustomObject]@{
+                            Kind     = 'candidate'
+                            Suite    = 'Logitech G HUB'
+                            Title    = "`"$($m.Name)`""
+                            Spec     = $m.Spec
+                            Note     = $note
+                            Path     = "$lghubDb-wal"
+                            Modified = $null
+                            IsRecent = $false
+                        })
+                    }
                 }
             }
         }
     } elseif ($lghubInstalled) {
         $findings.Add([PSCustomObject]@{
-            Kind     = 'cleared-macro'
+            Kind     = 'candidate'
             Suite    = 'Logitech G HUB'
             Title    = 'settings.db (missing)'
             Spec     = ''
-            Note     = 'G HUB is installed/running, but settings.db is missing - possible database deletion'
+            Note     = 'No settings.db at the expected location'
             Path     = $lghubDb
-            Modified = Get-Date
-            IsRecent = $true
+            Modified = $null
+            IsRecent = $false
         })
     }
 
+    # Keep one finding per path across overlapping roots. Prefer a vendor's
+    # interpretation when a profile is also under Documents or Desktop.
+    $reportedFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($prof in $ConfigProfiles) {
         if ($prof.Type -eq 'LGHUB') { continue }
-        $existingRoots = @($prof.Paths | Where-Object { Test-Path -LiteralPath $_ })
+        $existingRoots = @($prof.Paths | Where-Object {
+            try { Test-Path -LiteralPath $_ -ErrorAction Stop } catch { $script:ConfigSkips++; $false }
+        })
         if ($existingRoots.Count -eq 0) { continue }
 
         foreach ($root in $existingRoots) {
-            foreach ($f in @(Get-ChildItem -LiteralPath $root -Recurse -File -ErrorAction SilentlyContinue)) {
+            foreach ($f in (Get-ScanFiles $root -Vendor)) {
+                if (!(Test-ScanTime $f.LastWriteTime)) { continue }
+                if ($reportedFiles.Contains($f.FullName)) { continue }
                 $upFull = $f.FullName.ToUpperInvariant()
                 $isNoise = $false
                 foreach ($nf in $NoiseFolders) { if ($upFull.Contains($nf)) { $isNoise = $true; break } }
@@ -3193,12 +3833,13 @@ function Invoke-ConfigAndScriptAudit {
                 $check     = Analyze-ScriptFile -Path $f.FullName -ProfileType $prof.Type
 
                 if ($prof.Type -eq 'ATTACKSHARK' -and $f.Name -ieq 'macro.data' -and $f.Length -eq 0 -and $inSession) {
+                    [void]$reportedFiles.Add($f.FullName)
                     $findings.Add([PSCustomObject]@{
-                        Kind     = 'cleared-macro'
+                        Kind     = 'candidate'
                         Suite    = 'Attack Shark'
                         Title    = 'macro.data (0 B)'
                         Spec     = ''
-                        Note     = 'emptied since boot - possible macro cleanup'
+                        Note     = 'empty file · previous content unknown'
                         Path     = $f.FullName
                         Modified = $f.LastWriteTime
                         IsRecent = $true
@@ -3208,13 +3849,15 @@ function Invoke-ConfigAndScriptAudit {
 
                 if ($prof.Type -eq 'BLOODY' -and $upFull.Contains('\GUNLIB\') -and -not $inSession) { continue }
 
-                if ($check.HasMacro -or $inSession) {
+                if ($check.Detail -eq 'unreadable') { $script:ConfigSkips++ }
+                if ($check.HasMacro -or $check.Candidate -or $inSession -or $ext -in @('.AHK','.AU3')) {
+                    [void]$reportedFiles.Add($f.FullName)
                     $findings.Add([PSCustomObject]@{
-                        Kind     = if ($check.HasMacro) { 'active-macro' } else { 'recent-edit' }
+                        Kind     = if ($check.Candidate -or (!$check.HasMacro -and $ext -in @('.AHK','.AU3'))) { 'candidate' } elseif ($check.HasMacro) { 'active-macro' } else { 'recent-edit' }
                         Suite    = $prof.Name
                         Title    = $f.Name
                         Spec     = ''
-                        Note     = if ($check.Detail) { $check.Detail } else { 'config modified since boot' }
+                        Note     = if ($check.Detail) { $check.Detail } elseif ($ext -in @('.AHK','.AU3')) { 'script only, inspect manually' } else { 'config modified in scan window' }
                         Path     = $f.FullName
                         Modified = $f.LastWriteTime
                         IsRecent = $inSession
@@ -3232,29 +3875,25 @@ function Invoke-ConfigAndScriptAudit {
         $env:TEMP
     ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Sort-Object -Unique
 
-    $seenStandalone = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($dir in $userScanRoots) {
-        $files = @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue)
-        if ($dir -ne $env:TEMP) {
-            foreach ($sub in (Get-ChildItem -LiteralPath $dir -Directory -ErrorAction SilentlyContinue)) {
-                $files += @(Get-ChildItem -LiteralPath $sub.FullName -File -ErrorAction SilentlyContinue)
-            }
-        }
+        $files = @(Get-ScanFiles $dir)
         foreach ($f in $files) {
-            if (-not $seenStandalone.Add($f.FullName)) { continue }
+            if (!(Test-ScanTime $f.LastWriteTime)) { continue }
+            if (($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -or !$reportedFiles.Add($f.FullName)) { continue }
             $ext    = $f.Extension.ToUpperInvariant()
             $upName = $f.Name.ToUpperInvariant()
-            if ($upName.StartsWith('MACRO_DETECTOR')) { continue }
             $isMacroExt = $MacroScriptExtensions -contains $ext
             $isClickExe = ($ext -in @('.EXE', '.ZIP', '.RAR', '.7Z', '.LNK')) -and (Test-IsPureMacroName $upName)
             if ($isMacroExt -or $isClickExe) {
-                $detail = if ($isMacroExt) { (Analyze-ScriptFile -Path $f.FullName -ProfileType 'GENERIC').Detail } else { 'standalone autoclicker / macro binary' }
+                $analysis = if ($isMacroExt) { Analyze-ScriptFile -Path $f.FullName -ProfileType 'GENERIC' } else { $null }
+                if ($analysis.Detail -eq 'unreadable') { $script:ConfigSkips++ }
+                $detail = if ($isMacroExt) { $analysis.Detail } else { 'name match only' }
                 $findings.Add([PSCustomObject]@{
-                    Kind     = 'active-macro'
+                    Kind     = if ($analysis.HasMacro -and $ext -in @('.AHK','.AU3')) { 'active-macro' } else { 'candidate' }
                     Suite    = 'Standalone'
                     Title    = $f.Name
                     Spec     = ''
-                    Note     = if ($detail) { $detail } else { 'macro script on disk' }
+                    Note     = if ($detail) { $detail } else { 'extension only, inspect file manually' }
                     Path     = $f.FullName
                     Modified = $f.LastWriteTime
                     IsRecent = ($f.LastWriteTime -ge $sessionCutoff)
@@ -3263,159 +3902,78 @@ function Invoke-ConfigAndScriptAudit {
         }
     }
 
-    $meta = if ($findings.Count -gt 0) { "$($findings.Count) finding$(if ($findings.Count -ne 1) {'s'})" } else { 'clean' }
-    Write-Section '06' 'Configs & Scripts' $meta
+    Add-VendorFiles $findings
+    # Apply the same window before counts, summaries and display limits.
+    $findings = @($findings | Where-Object {
+        if ($_.Modified) { Test-ScanTime $_.Modified }
+        else { !$script:Windowed -or $_.Kind -eq 'ghub' -or $_.Title -eq 'settings.db (missing)' }
+    } | Sort-Object @{Expression={if ($_.Modified) {$_.Modified.ToUniversalTime().Ticks} else {[long]::MinValue}};Descending=$true},Title,Path)
+    foreach ($item in $findings) {
+        if ($item.Kind -eq 'ghub') {
+            $script:Stats.GHub++
+            if ($item.State -eq 'UNASSIGNED') {
+                $script:Stats.Assignments += @{State='UNASSIGNED';Text="$($item.Title) · no saved trigger"}
+            }
+            foreach ($link in $item.Links) {
+                $text="$($item.Title) · $($link.Target) · $($link.Context)"
+                if ($link.State -eq 'BOUND') { $script:Stats.Bound.Add($text) }
+                else { $script:Stats.Assignments += @{State=$link.State;Text=$text} }
+            }
+        } elseif ($item.Kind -ne 'context') {
+            $script:Stats.Files++
+            if ($item.Kind -eq 'active-macro') { $script:Stats.Checks += 'Macro settings' }
+        }
+    }
+    Write-Section '06' 'Configs & scripts'
+    if ($script:ConfigSkips) { Write-Row passive 'skipped' "$script:ConfigSkips unreadable, unsupported or linked items" }
+    if ($script:Excluded) { Write-Verbose ('Linked or offline items skipped: ' + $script:Excluded) }
+
+    $datedCount=@($findings | Where-Object Modified).Count
+    if (!$AllMatches -and $datedCount -gt 25) { Write-Row passive 'limit' 'Showing 25 newest events · use -AllMatches for all' }
 
     if ($findings.Count -eq 0) {
-        Write-Clean 'no saved macros, deleted WAL macros, or scripts found'
+        if ($script:ConfigSkips -or $script:Excluded) { Write-Row passive 'unknown' 'No matches in readable configs' }
+        else { Write-Clean 'no matching saved macros or scripts' }
         return
     }
 
-    foreach ($h in ($findings | Sort-Object @{Expression={$_.Kind -in @('deleted-macro', 'cleared-macro')};Descending=$true}, @{Expression={$_.IsRecent};Descending=$true}, Modified -Descending | Select-Object -First 25)) {
+    $shown=0
+    foreach ($h in $findings) {
+        if ($h.Modified -and !$AllMatches -and $shown -ge 25) { continue }
+        if ($h.Modified) { $shown++ }
+        $historical = !$h.Modified -and $h.Kind -ne 'ghub' -and $h.Title -ne 'settings.db (missing)'
         $isHigh = ($h.Kind -in @('deleted-macro', 'cleared-macro', 'active-macro')) -and $h.IsRecent
         $tag    = switch ($h.Kind) {
+            'candidate' { 'check' }
+            'context' { 'window' }
+            'log' { 'log' }
             'deleted-macro' { 'deleted' }
             'cleared-macro' { 'cleared' }
             'recent-edit'   { 'edited'  }
             default         { 'macro'   }
         }
 
-        $headline = "$($h.Suite) $($script:GlyphDot) $($h.Title)"
-        $tsStr    = '{0:dd.MM HH:mm} ({1})' -f $h.Modified, (Format-Age $h.Modified)
+        $headline = if ($h.Kind -eq 'ghub') { "$($h.Title)   ·   $($h.Suite)" } else { "$($h.Suite) · $($h.Title)" }
+        $tsStr = ''
 
         $subs = [Collections.Generic.List[hashtable]]::new()
+        foreach ($detail in $h.Details) {
+            $token = if ($detail -like 'Trigger *') { 'SnowBold' } else { 'CoolMist' }
+            $subs.Add(@{Text=$detail; Token=$token})
+        }
         if ($h.Spec) { $subs.Add(@{ Text = $h.Spec; Token = $(if ($isHigh) { 'AlertNote' } else { 'Sky' }) }) }
         $noteTok = if ($isHigh -and $h.Kind -in @('deleted-macro', 'cleared-macro') -and -not $h.Spec) { 'AlertNote' } else { 'CoolMist' }
         if ($h.Note) { $subs.Add(@{ Text = $h.Note; Token = $noteTok }) }
-        if ($h.Path) { $subs.Add(@{ Text = $h.Path; Token = 'Steel' }) }
+        if ($h.Path -and ($AllMatches -or $h.Kind -ne 'ghub')) { $subs.Add(@{ Text = $h.Path; Token = 'Steel' }) }
 
-        Write-Row -Severity $(if ($isHigh) { 'high' } else { 'review' }) -Tag $tag -Title $headline -Right $tsStr -SubLines $subs.ToArray()
-
-        $tStr       = $h.Modified.ToString('HH:mm')
-        $cardDetail = if ($h.Spec) { "$($h.Spec) - $($h.Note)" } else { $h.Note }
-        $dedupeKey  = "$($h.Path)|$($h.Title)"
-
-        if ($h.Kind -eq 'deleted-macro' -and $h.IsRecent) {
-            Add-High -Tag 'deleted' -Title $headline -Detail $cardDetail -Time $tStr -Key $dedupeKey -Priority 3
-        } elseif ($h.Kind -eq 'deleted-macro') {
-            Add-Med "Earlier deleted macro ($($h.Suite), $($h.Modified.ToString('dd.MM HH:mm'))): $($h.Title) - $cardDetail"
-        } elseif ($h.Kind -eq 'cleared-macro') {
-            Add-High -Tag 'cleared' -Title $headline -Detail $cardDetail -Time $tStr -Key $dedupeKey -Priority 3
-        } elseif ($h.Kind -eq 'active-macro' -and $h.IsRecent) {
-            Add-High -Tag 'macro' -Title $headline -Detail $cardDetail -Time $tStr -Key $dedupeKey -Priority 2
-        } elseif ($h.Kind -eq 'recent-edit') {
-            Add-Med "$headline ($tStr): $cardDetail"
-        } else {
-            Add-Med "Saved macro ($($h.Suite)): $($h.Title) - $cardDetail"
+        $badgeStyle = ''
+        if ($h.Kind -eq 'ghub') {
+            $tsStr=" $($h.State) "
+            $badgeStyle='Badge'
         }
+        Write-Row -Severity $(if ($h.Kind -eq 'context') { 'passive' } elseif ($isHigh) { 'high' } else { 'review' }) -At $h.Modified -Undated:$historical -Tag $tag -Title $headline -Right $tsStr -RightToken $badgeStyle -SubLines $subs.ToArray()
+
     }
-}
-
-function Write-Summary {
-    $highCount = $script:HighFindings.Count
-    $medCount  = $script:MedFindings.Count
-
-    Write-UiRaw '' -NewLine
-    Write-UiRaw '' -NewLine
-    Write-Divider -Bright
-    Write-UiRaw '' -NewLine
-
-    Write-Margin
-    if ($highCount -gt 0) {
-        $pillText = ' High Risk '
-        $rightTxt = "$highCount high" + $(if ($medCount -gt 0) { "  $($script:GlyphDot)  $medCount review" } else { '' })
-        $pad      = [Math]::Max(2, $script:UiWidth - $pillText.Length - $rightTxt.Length)
-        Write-UiToken -Text $pillText -Token 'VerdictHi'
-        Write-UiRaw (' ' * $pad)
-        Write-UiToken -Text "$highCount high" -Token 'AlertNote'
-        if ($medCount -gt 0) {
-            Write-UiToken -Text "  $($script:GlyphDot)  " -Token 'Rail'
-            Write-UiToken -Text "$medCount review" -Token 'Sky' -NewLine
-        } else {
-            Write-UiRaw '' -NewLine
-        }
-    } elseif ($medCount -gt 0) {
-        $pillText = ' Review '
-        $rightTxt = "$medCount item$(if ($medCount -ne 1) {'s'}) to check"
-        $pad      = [Math]::Max(2, $script:UiWidth - $pillText.Length - $rightTxt.Length)
-        Write-UiToken -Text $pillText -Token 'VerdictRv'
-        Write-UiRaw (' ' * $pad)
-        Write-UiToken -Text $rightTxt -Token 'Sky' -NewLine
-    } else {
-        $pillText = ' Clean '
-        $rightTxt = 'no macro activity, scripts, or cleanup detected'
-        $pad      = [Math]::Max(2, $script:UiWidth - $pillText.Length - $rightTxt.Length)
-        Write-UiToken -Text $pillText -Token 'VerdictOk'
-        Write-UiRaw (' ' * $pad)
-        Write-UiToken -Text $rightTxt -Token 'CleanIce' -NewLine
-    }
-
-    if ($highCount -gt 0) {
-        $ordered      = @($script:HighFindings | Sort-Object Priority -Descending | Select-Object -First 10)
-        $detailIndent = ' ' * ($script:MarginLeft + $script:TagSlotWidth)
-
-        foreach ($f in $ordered) {
-            Write-UiRaw '' -NewLine
-            $isCrit    = ($f.Priority -ge 2)
-            $timeStr   = if ($f.Time) { Truncate-UiText $f.Time 12 } else { '' }
-            $maxTitle  = $script:ContentWidth - $(if ($timeStr) { $timeStr.Length + 2 } else { 0 })
-            $titleDisp = Truncate-UiText $f.Title $maxTitle
-
-            Write-Margin
-            if ($isCrit) {
-                Write-TagSlot -Tag $f.Tag -Token 'PillAlert' -AsPill
-                Write-UiToken -Text $titleDisp -Token 'SnowBold'
-            } else {
-                Write-TagSlot -Tag $f.Tag -Glyph $script:GlyphSquare -GlyphToken 'Sky' -Token 'SkyBold'
-                Write-UiToken -Text $titleDisp -Token 'Snow'
-            }
-            if ($timeStr) {
-                $pad = [Math]::Max(2, $script:ContentWidth - $titleDisp.Length - $timeStr.Length)
-                Write-UiRaw (' ' * $pad)
-                Write-UiToken -Text $timeStr -Token $(if ($isCrit) { 'AlertTime' } else { 'ReviewTime' }) -NewLine
-            } else {
-                Write-UiRaw '' -NewLine
-            }
-
-            if ($f.Detail) {
-                $detTok = if ($isCrit) { 'CoolMist' } else { 'Steel' }
-                foreach ($dl in @(Wrap-UiText $f.Detail $script:ContentWidth)) {
-                    Write-UiRaw $detailIndent
-                    Write-UiToken -Text $dl -Token $detTok -NewLine
-                }
-            }
-        }
-        if ($highCount -gt $ordered.Count) {
-            Write-UiRaw '' -NewLine
-            Write-Margin
-            Write-UiToken -Text ("... and {0} more high-priority alert(s) above" -f ($highCount - $ordered.Count)) -Token 'Steel' -NewLine
-        }
-    } elseif ($medCount -gt 0) {
-        $shown        = @($script:MedFindings | Select-Object -First 5)
-        $detailIndent = ' ' * ($script:MarginLeft + $script:TagSlotWidth)
-        foreach ($m in $shown) {
-            Write-UiRaw '' -NewLine
-            $lines = @(Wrap-UiText $m $script:ContentWidth)
-            for ($i = 0; $i -lt $lines.Count; $i++) {
-                if ($i -eq 0) {
-                    Write-Margin
-                    Write-TagSlot -Tag 'review' -Glyph $script:GlyphSquare -GlyphToken 'Sky' -Token 'SkyBold'
-                    Write-UiToken -Text $lines[$i] -Token 'CoolMist' -NewLine
-                } else {
-                    Write-UiRaw $detailIndent
-                    Write-UiToken -Text $lines[$i] -Token 'CoolMist' -NewLine
-                }
-            }
-        }
-        if ($medCount -gt $shown.Count) {
-            Write-UiRaw '' -NewLine
-            Write-Margin
-            Write-UiToken -Text ("... and {0} more item(s) above" -f ($medCount - $shown.Count)) -Token 'Steel' -NewLine
-        }
-    }
-
-    Write-UiRaw '' -NewLine
-    if ($script:UseVt) { [Console]::Write(("{0}[0m" -f $script:Esc)) }
 }
 
 function Main {
@@ -3425,12 +3983,13 @@ function Main {
     $principal = [Security.Principal.WindowsPrincipal]::new($identity)
     $isAdmin   = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
+    if (!$isAdmin) { Write-AdminNotice }
     $inInstanceOnly = Read-InstanceMode
 
     $bootTime = try {
         (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime
     } catch {
-        (Get-Date).AddMilliseconds(-[Environment]::TickCount)
+        (Get-Date).AddMilliseconds(-[double][MacroDetector.V10.SessionClock]::GetTickCount64())
     }
 
     $sinceTime = if ($SinceMinutes -gt 0) {
@@ -3442,19 +4001,34 @@ function Main {
         [DateTime]::new(2000, 1, 1, 0, 0, 0, [DateTimeKind]::Local)
     }
 
+    $script:StartInfo = Get-StartInfo
+    $script:Windowed = [bool]($inInstanceOnly -or $SinceMinutes)
+    $script:WindowEnd = Get-Date
+    $script:WindowStart = $sinceTime
+    if ($inInstanceOnly -and !$SinceMinutes -and $script:StartInfo.Start -gt $bootTime) {
+        $sinceTime=$script:StartInfo.Start
+        $script:WindowStart=$sinceTime
+    }
+    $script:RecentFrom = if ($sinceTime -gt $bootTime) { $sinceTime } else { $bootTime }
+    $script:ReviewRules = @(Get-ReviewRules)
+
+    $script:Stats = New-ScanStats
     Write-SessionBar -IsAdmin $isAdmin -BootTime $bootTime -InInstanceOnly $inInstanceOnly
+    $script:Stats.Collect=$true
 
     $volumeMap      = Get-NtVolumeMap
     $configProfiles = Get-WatchedConfigProfiles
-
+    Invoke-ExecutionsAudit      -IsAdmin $isAdmin -SinceTime $sinceTime -BootTime $bootTime -VolumeMap $volumeMap
     Invoke-DeviceAudit          -SinceTime $sinceTime -BootTime $bootTime
     Invoke-SoftwareAudit
     Invoke-ProcessAudit
-    Invoke-ExecutionsAudit      -IsAdmin $isAdmin -SinceTime $sinceTime -BootTime $bootTime -VolumeMap $volumeMap
+
     Invoke-UsnJournalAudit      -IsAdmin $isAdmin -SinceTime $sinceTime -BootTime $bootTime -ConfigProfiles $configProfiles
     Invoke-ConfigAndScriptAudit -SinceTime $sinceTime -BootTime $bootTime -ConfigProfiles $configProfiles
-    Write-Summary
+    Write-OrderedRows
+    $script:Stats.Collect=$false
+    Write-ScanSummary -IsAdmin $isAdmin
+
 }
 
 Main
-
