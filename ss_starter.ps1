@@ -391,7 +391,7 @@ try {
     Clear-DownloadStatus
     foreach ($message in $hashMismatches) { Write-Host $message -ForegroundColor Red }
     foreach ($message in $otherIssues) { Write-Host $message -ForegroundColor Yellow }
-    Write-Host '^_^'
+    Write-Host 'hello!'
 
     if ($VerifyOnly) {
         if ($hadFailures) { exit 1 }
@@ -448,9 +448,9 @@ public static IntPtr[] ExplorerWindows() {
         if ($scripts.ContainsKey($name)) { Invoke-ScriptWindow $name }
     }
 
-    Write-Host 'Opening clipboard history (Win+V). Press Esc to close it.' -ForegroundColor Cyan
+    Write-Host 'opening clipboard history (Win+V). press Esc to close it.' -ForegroundColor Cyan
     [SSStarter.StarterWindow]::ShowClipboardHistory()
-    [void](Read-Host 'Return to this window and press Enter to open folders')
+    [void](Read-Host 'return to this window and press Enter to open folders')
 
     $shell = New-Object -ComObject Shell.Application
     $recent = $shell.NameSpace('shell:Recent')
